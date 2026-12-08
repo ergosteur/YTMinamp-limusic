@@ -183,17 +183,13 @@ def linux() -> str:
     t = sub(t, "/limusic.deb", "/ytminamp.deb", None)
     t = sub(t, "dpkg -L limusic", "dpkg -L ytminamp")
     t = sub(t, "-W limusic", "-W ytminamp")
-    # The bundle check's objdump fails silently under pipefail on a file it can't read, failing the
-    # step with no message: name the file and stop there, after listing what usr/bin holds.
-    t = sub(
-        t,
-        """          for f in "$APPDIR"/usr/lib/*.so* "$APPDIR"/usr/lib64/*.so* \\\n""",
-        """          ls -la "$APPDIR"/usr/bin\n"""
-        """          for f in "$APPDIR"/usr/lib/*.so* "$APPDIR"/usr/lib64/*.so* \\\n""",
-    )
+    # The bundle check runs objdump on everything in usr/bin, where the .wsz file association has
+    # Tauri put xdg-mime, a shell script: objdump refuses it, and under pipefail that ended the step
+    # with no message. Scripts are skipped; an ELF objdump can't read is named, and fails the step.
     t = sub(
         t,
         """            objdump -p "$f" 2>/dev/null | awk '/NEEDED/{print $2}'\n""",
+        """            [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue\n"""
         """            if ! objdump -p "$f" > /tmp/objdump.txt 2> /tmp/objdump.err; then\n"""
         """              echo "::error::objdump cannot read $f: $(ls -l "$f") $(head -3 /tmp/objdump.err)" >&2\n"""
         """              exit 1\n"""
