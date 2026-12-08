@@ -183,6 +183,23 @@ def linux() -> str:
     t = sub(t, "/limusic.deb", "/ytminamp.deb", None)
     t = sub(t, "dpkg -L limusic", "dpkg -L ytminamp")
     t = sub(t, "-W limusic", "-W ytminamp")
+    # The bundle check's objdump fails silently under pipefail on a file it can't read, failing the
+    # step with no message: name the file and stop there, after listing what usr/bin holds.
+    t = sub(
+        t,
+        """          for f in "$APPDIR"/usr/lib/*.so* "$APPDIR"/usr/lib64/*.so* \\\n""",
+        """          ls -la "$APPDIR"/usr/bin\n"""
+        """          for f in "$APPDIR"/usr/lib/*.so* "$APPDIR"/usr/lib64/*.so* \\\n""",
+    )
+    t = sub(
+        t,
+        """            objdump -p "$f" 2>/dev/null | awk '/NEEDED/{print $2}'\n""",
+        """            if ! objdump -p "$f" > /tmp/objdump.txt 2> /tmp/objdump.err; then\n"""
+        """              echo "::error::objdump cannot read $f: $(ls -l "$f") $(head -3 /tmp/objdump.err)" >&2\n"""
+        """              exit 1\n"""
+        """            fi\n"""
+        """            awk '/NEEDED/{print $2}' /tmp/objdump.txt\n""",
+    )
     return t + upload_step(
         "target/release/bundle/appimage/ytminamp_${VERSION}_*.AppImage"
         ' $([ "${{ steps.deb_check.outcome }}" = success ] && echo target/release/bundle/deb/ytminamp_${VERSION}_*.deb || true)'
@@ -200,6 +217,8 @@ def windows() -> str:
         """tauri build "${BUNDLES[@]}" --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'""",
     )
     t = sub(t, "name: limusic-dry-run-", "name: ytminamp-dry-run-")
+    # Tauri names the built binary after mainBinaryName.
+    t = sub(t, "-Exe target/release/limusic-app.exe", "-Exe target/release/ytminamp.exe")
     t = sub(t, "            target/release/bundle/nsis/*.sig\n", "")
     return t + upload_step(
         "target/release/bundle/nsis/ytminamp_${VERSION}_x64-setup.exe target/release/bundle/msi/ytminamp_${VERSION}_*.msi"
