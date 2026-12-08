@@ -16,10 +16,11 @@
 		Delete02Icon,
 		FileImportIcon,
 		LinkSquare02Icon,
-		Loading03Icon,
 		MusicNote01Icon,
 		PencilEdit02Icon
 	} from '@hugeicons/core-free-icons';
+	import LimusicLoader from './LimusicLoader.svelte';
+	import LogoMark from './LogoMark.svelte';
 	import { untrack, type Snippet } from 'svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
@@ -103,6 +104,8 @@
 	// (same as Last.fm's `watchLastfm`): a second subscription here would double the toasts.
 	let lbProfile = $state<api.ListenBrainzProfile | null>(null);
 	let lbToken = $state('');
+	let lbCustom = $state(false); // the URL field only exists while this is on
+	let lbUrl = $state('');
 	$effect(() => {
 		const name = listenbrainz.connected ? listenbrainz.username : null;
 		lbProfile = null;
@@ -111,11 +114,17 @@
 			.then((p) => listenbrainz.username === name && (lbProfile = p))
 			.catch(() => {});
 	});
+	// Keep the token while connecting so a wrong address doesn't mean pasting it again.
+	$effect(() => {
+		if (listenbrainz.connected) lbToken = '';
+	});
+	// The button and the token field's Enter both go through here, so both get the checks.
+	const lbReady = $derived(
+		!!lbToken.trim() && !(lbCustom && !lbUrl.trim()) && !listenbrainz.connecting
+	);
 	function connectLb() {
-		const token = lbToken.trim();
-		if (!token) return;
-		lbToken = '';
-		connectListenBrainz(token);
+		if (!lbReady) return;
+		connectListenBrainz(lbToken.trim(), lbCustom ? lbUrl.trim() : '');
 	}
 	const num = (n: number) => n.toLocaleString(currentLocale.id);
 	const since = $derived(
@@ -339,7 +348,7 @@
 </script>
 
 {#snippet row_(o: { title: string; desc?: string; control?: Snippet; below?: Snippet })}
-	<div class="px-4 py-3.5">
+	<div data-setting-row class="px-4 py-3.5">
 		<div class="flex items-center justify-between gap-4">
 			<span class="min-w-0 text-sm font-medium">{o.title}</span>
 			{#if o.control}
@@ -360,7 +369,7 @@
 		<section class={GROUP}>
 			<!-- The account, the way Last.fm's own profile header shows it: avatar, name, and the
 			     three counts under it. -->
-			<div class="mb-2.5 overflow-hidden rounded-xl border bg-card">
+			<div data-settings-card class="mb-2.5 overflow-hidden rounded-xl border bg-card">
 				<div class="flex items-center gap-3.5 px-4 py-4">
 					<div
 						class="flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted ring-1 ring-border"
@@ -421,7 +430,7 @@
 				{/if}
 			</div>
 			<!-- ListenBrainz: same plays, second service. Token auth instead of the browser flow. -->
-			<div class="mb-2.5 overflow-hidden rounded-xl border bg-card">
+			<div data-settings-card class="mb-2.5 overflow-hidden rounded-xl border bg-card">
 				<div class="flex items-center gap-3.5 px-4 py-4">
 					<div
 						class="flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted ring-1 ring-border"
@@ -503,6 +512,19 @@
 							<HugeiconsIcon icon={LinkSquare02Icon} size={15} />
 							{t('settings.scrobbling.lb_open_settings')}
 						</Button>
+						<label class="mb-2 flex items-center justify-between gap-3 text-xs">
+							{t('settings.scrobbling.lb_custom_instance')}
+							<Switch bind:checked={lbCustom} />
+						</label>
+						{#if lbCustom}
+							<Input
+								class="mb-2 h-8 font-mono text-xs"
+								bind:value={lbUrl}
+								placeholder="https://listenbrainz.example.com"
+								aria-label={t('settings.scrobbling.lb_url_label')}
+								spellcheck={false}
+							/>
+						{/if}
 						<div class="flex gap-2">
 							<Input
 								class="h-8 font-mono text-xs"
@@ -515,11 +537,11 @@
 							/>
 							<Button
 								size="sm"
-								disabled={!lbToken.trim() || listenbrainz.connecting}
+								disabled={!lbReady}
 								onclick={connectLb}
 							>
 								{#if listenbrainz.connecting}
-									<HugeiconsIcon icon={Loading03Icon} size={15} class="animate-spin" />
+									<LimusicLoader class="size-4 text-current" />
 								{:else}
 									{t('settings.scrobbling.connect')}
 								{/if}
@@ -528,7 +550,7 @@
 					</div>
 				{/if}
 			</div>
-			<div class={CARD}>
+			<div data-settings-card class={CARD}>
 				{@render row_({
 					title: t('settings.scrobbling.enable'),
 					desc: t('settings.scrobbling.enable_hint'),
@@ -544,7 +566,7 @@
 
 		<section class={GROUP}>
 			<h3 class={LABEL}>{t('settings.scrobbling.section_timing')}</h3>
-			<div class={CARD}>
+			<div data-settings-card class={CARD}>
 				{@render row_({
 					title: t('settings.scrobbling.percent'),
 					desc: t('settings.scrobbling.percent_hint'),
@@ -560,7 +582,7 @@
 
 		<section class={GROUP}>
 			<h3 class={LABEL}>{t('settings.scrobbling.section_metadata')}</h3>
-			<div class={CARD}>
+			<div data-settings-card class={CARD}>
 				{@render row_({
 					title: t('settings.scrobbling.split_titles'),
 					desc: t('settings.scrobbling.split_titles_hint'),
@@ -581,11 +603,11 @@
 			</div>
 		</section>
 
-		<section class={GROUP}>
+		<section data-setting-row class={GROUP}>
 			<h3 class={LABEL}>{t('settings.scrobbling.section_rules')}</h3>
 			<p class={HINT}>{t('settings.scrobbling.rules_hint')}</p>
 			{#if cfg.rules.length}
-				<div class="{CARD} mb-2.5">
+				<div data-settings-card class="{CARD} mb-2.5">
 					{#each cfg.rules as rule, i (i)}
 						<div class="px-4 py-3 {rule.enabled ? '' : 'opacity-60'}">
 							<div class="flex items-center gap-2.5">
@@ -729,10 +751,10 @@
 			{/if}
 		</section>
 
-		<section class={GROUP}>
+		<section data-setting-row class={GROUP}>
 			<h3 class={LABEL}>{t('settings.scrobbling.section_edits')}</h3>
 			<p class={HINT}>{t('settings.scrobbling.edits_hint')}</p>
-			<div class={CARD}>
+			<div data-settings-card class={CARD}>
 				{#each shownEdits as e, i (i)}
 					<div class="flex items-center gap-3 px-4 py-2.5">
 						<div class="min-w-0 flex-1">
@@ -773,6 +795,7 @@
 	</div>
 
 	<aside
+		data-settings-aside
 		class="flex shrink-0 flex-col overflow-y-auto bg-muted/30 px-5 py-5 lg:w-[22rem] lg:border-l max-lg:border-t"
 	>
 		<div class="mb-2.5 flex items-center gap-2">
@@ -868,7 +891,7 @@
 						{#if track.thumbnail}
 							<img src={thumb(track.thumbnail, 96)} alt="" class="size-full object-cover" draggable="false" />
 						{:else}
-							<HugeiconsIcon icon={MusicNote01Icon} size={20} class="text-muted-foreground" />
+							<LogoMark class="size-3/4 text-muted-foreground/20" />
 						{/if}
 					</div>
 					<div class="min-w-0 flex-1">
@@ -884,7 +907,7 @@
 								<div class="truncate text-xs text-muted-foreground">{preview.album}</div>
 							{/if}
 						{:else}
-							<HugeiconsIcon icon={Loading03Icon} size={16} class="animate-spin text-muted-foreground" />
+							<LimusicLoader class="size-5" />
 						{/if}
 					</div>
 				</div>
@@ -923,7 +946,7 @@
 	{:else if lastfm.connecting}
 		<!-- Cancels the browser authorization, same as a second click on the titlebar button. -->
 		<Button variant="ghost" size="sm" class="gap-1.5" onclick={disconnectLastfm}>
-			<HugeiconsIcon icon={Loading03Icon} size={15} class="animate-spin" />
+			<LimusicLoader class="size-4" />
 			{t('common.cancel')}
 		</Button>
 	{:else}

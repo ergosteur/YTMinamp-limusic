@@ -1,14 +1,16 @@
 // What the playlist editor's bottom buttons do (REM, MISC, and LIST to load a playlist or save
 // the queue as one) on Limusic's real queue. Only the upcoming tracks can move or go: the playing row and the ones
 // before it stay put, the same rule Limusic's own queue panel follows.
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import * as api from '$lib/api';
-import { auth, playFrom, playback } from '$lib/player.svelte';
+import { auth, enqueue, playFrom, playback, toast } from '$lib/player.svelte';
 import { importError, isSpotifyLink } from '$lib/import.svelte';
 import { parseYtLink } from '$lib/ytlink';
 import { flashMarquee } from './skinApi.js';
 import { uiState } from './uiState.js';
 import { markedRows, selectNone } from './selection.js';
-import { isStation, openStationUrl } from './radio.js';
+import { isStation, openStationUrl, playPlaylistFile } from './radio.js';
 
 /** Remove the selected tracks that are still to come, last first so the indices stay valid. */
 export async function removeSelected() {
@@ -99,12 +101,12 @@ const NEVER = (/** @type {import('$lib/api').BrowseItem} */ p) => p.id === api.O
 
 /**
  * The playlists in `playlists` that accept songs: all but On Repeat, Liked Music and the ones the
- * playlist membership crawl found saved from someone else (`readOnlyPlaylists`, as Limusic's own
+ * playlist membership crawl found saved from someone else (`readonlyPlaylists`, as Limusic's own
  * picker does). A playlist the crawl hasn't seen yet still shows.
  * @param {import('$lib/api').BrowseItem[]} playlists
  */
 export async function addablePlaylists(playlists) {
-	const readOnly = await api.readOnlyPlaylists().catch(() => /** @type {string[]} */ ([]));
+	const readOnly = await api.readonlyPlaylists().catch(() => /** @type {string[]} */ ([]));
 	return playlists.filter((p) => !NEVER(p) && !readOnly.includes(p.id));
 }
 
@@ -191,6 +193,107 @@ export async function openLink(url) {
 	if (!target) return !/youtu\.?be/i.test(url) && (await openStationUrl(url)) ? 'played' : 'not-a-link';
 	await playTarget(target);
 	return 'played';
+}
+
+/** Why a link wasn't played: `openLink`'s other answers. */
+export const LINK_PROBLEMS = {
+	'not-a-link': "That isn't a YouTube Music, Spotify or radio stream link",
+	'spotify-playlist': 'A Spotify playlist: use Import from Spotify to bring it over'
+};
+
+/**
+ * Links from outside the app while Winamp mode is open (`ytminamp <link>` against the running app,
+ * MPRIS OpenUri; winamp.rs `take_links`): the first one among the arguments is played, as Open URL
+ * would. The title ticker says why one couldn't be.
+ * @returns {Promise<import('@tauri-apps/api/event').UnlistenFn>}
+ */
+export function followOpenLinks() {
+	return listen('winamp-open-link', async (/** @type {{ payload: string[] }} */ e) => {
+		const url = e.payload.find(
+			(a) => !a.startsWith('-') && (isSpotifyLink(a) || parseYtLink(a) || /^https?:\/\//i.test(a))
+		);
+		try {
+			const result = url ? await openLink(url) : 'not-a-link';
+			if (result !== 'played') flashMarquee(LINK_PROBLEMS[result], 10_000);
+		} catch (err) {
+			console.error('open link failed', err);
+			flashMarquee(`Couldn't open it: ${err}`, 10_000);
+		}
+	});
+}
+
+/**
+ * Add what a link names to the queue (`ytminamp --add`, `--play-next`): a song, an album, a
+ * playlist, a Spotify track or album found on YouTube Music, a radio stream, or a playlist file's
+ * stations. Limusic's own message says how it went.
+ * @param {string} link
+ * @param {boolean} next after the current track, instead of at the end
+ */
+async function queueLink(link, next) {
+	/** @type {{ kind: string, id: string } | null} */
+	let target;
+	if (isSpotifyLink(link)) {
+		const found = await api.importResolve(link.trim()).catch((e) => {
+			throw importError(e);
+		});
+		if (found.kind === 'playlist') throw LINK_PROBLEMS['spotify-playlist'];
+		if (found.kind === 'song') return enqueue([found.song], next);
+		target = found;
+	} else target = parseYtLink(link);
+	if (target?.kind === 'song') return enqueue([await api.song(target.id)], next);
+	if (target?.kind === 'artist') throw "An artist can't be queued: open the link to play their radio";
+	if (target) {
+		const page = target.kind === 'album' ? await api.getAlbum(target.id) : await api.getPlaylist(target.id);
+		const continuation = 'continuation' in page ? page.continuation : undefined;
+		return enqueue(page.items, next, page.title ?? '', continuation);
+	}
+	// A web address is a radio stream or playlist; anything else, a playlist file.
+	/** @type {api.SongItem[] | null} */
+	let stations = null;
+	if (/^https?:\/\//i.test(link)) {
+		if (!/youtu\.?be/i.test(link)) stations = await invoke('radio_open_url', { url: link });
+	} else if (/\.(m3u8?|pls)$/i.test(link)) stations = await invoke('radio_open_file', { path: link });
+	if (!stations) throw LINK_PROBLEMS['not-a-link'];
+	return enqueue(stations, next);
+}
+
+/**
+ * Play what a link names now (`ytminamp --play <link>`): as Open URL would, or a playlist file's
+ * stations.
+ * @param {string} link
+ */
+async function playLink(link) {
+	if (!isSpotifyLink(link) && !parseYtLink(link) && !/^https?:\/\//i.test(link)) {
+		if (!/\.(m3u8?|pls)$/i.test(link)) throw LINK_PROBLEMS['not-a-link'];
+		return playPlaylistFile(link);
+	}
+	const result = await openLink(link);
+	if (result !== 'played') throw LINK_PROBLEMS[result];
+}
+
+/**
+ * Play or queue the links the command line sends (cli.rs): those waiting now, and each one sent
+ * from here on, in order. Both the Winamp window and Limusic's follow; Rust hands them to one.
+ * @returns {() => void} stops listening
+ */
+export function followQueuedLinks() {
+	let queue = Promise.resolve();
+	const next = () => {
+		queue = queue
+			.then(async () => {
+				/** @type {{ link: string, next: boolean, play: boolean }[]} */
+				const waiting = await invoke('ytminamp_queued_links');
+				for (const { link, next, play } of waiting) {
+					await (play ? playLink(link) : queueLink(link, next)).catch((e) =>
+						toast.error(`Couldn't ${play ? 'play' : 'queue'} it: ${e}`)
+					);
+				}
+			})
+			.catch((e) => console.error('opening command line links failed', e));
+	};
+	const unlisten = listen('ytminamp-queue', next);
+	unlisten.then(next);
+	return () => void unlisten.then((f) => f());
 }
 
 /** @param {string} link a Spotify link */

@@ -21,5 +21,7 @@ pub fn parse(text: &str) -> Vec<(u8, u8, u8)> {
             let b = parts.next()?.parse().ok()?;
             Some((r, g, b))
         })
+        // The format has 24.
+        .take(64)
         .collect()
 }

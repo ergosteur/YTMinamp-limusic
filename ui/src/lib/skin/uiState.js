@@ -40,6 +40,9 @@ export const uiState = {
 	visMode: /** @type {"analyzer" | "off"} */ ('analyzer'),
 	/** The analyzer's levels: like Winamp's own (the default), or linear as builds 5-7 had them. */
 	vizLevels: /** @type {'winamp' | 'linear'} */ ('winamp'),
+	/** The analyzer's refresh rate, as a divisor of full (about 60 fps): 1, 2, 4 or 8, Winamp's
+	 * Full, Half, Quarter and Eighth. */
+	vizRefresh: 1,
 	/** Latest 75 analyzer columns from Rust's `winamp-viz` event (viz.rs). */
 	vizColumns: /** @type {number[] | null} */ (null),
 	/** When they came (`performance.now()`): stale columns mean no live feed (testPattern.js). */

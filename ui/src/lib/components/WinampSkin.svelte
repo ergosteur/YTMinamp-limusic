@@ -26,6 +26,7 @@
 	import { isStation } from '../skin/radio.js';
 	import { currentPage, floatLibrary, onLibraryOpenRequest } from '../skin/library.js';
 	import { SKIN_SELECT_EVENT } from '../skin/skinBrowser.js';
+	import { followOpenedSkins } from '../skin/installSkin.js';
 	import { isLit } from '../skin/focus.js';
 	import { coverFor } from '../skin/art.js';
 	import { LIST, SEARCH_INPUT_H, drawPlaylist, drawSearch } from '../skin/render/playlist.js';
@@ -202,10 +203,17 @@
 		};
 
 		// Panels need the skin (album art's size depends on its frame), so they come back after it.
+		/** @type {(() => void) | undefined} */
+		let stopOpenedSkins;
+		let gone = false;
 		applySkin(loadSkin())
 			.then(() => pinned)
 			.then(restorePrefs)
-			.catch((e) => logUi('error', `winamp prefs failed: ${e}`));
+			.catch((e) => logUi('error', `winamp prefs failed: ${e}`))
+			// A skin file opened with the app: after the first skin, so that can't land over it.
+			.then(() => {
+				if (!gone) stopOpenedSkins = followOpenedSkins((path) => applySkin(selectSkin(path)));
+			});
 		// The menus' playlists (Play ▸, LIST), fetched now so the first right-click needn't wait.
 		refreshLibrary().catch((e) => logUi('warn', `winamp library prefetch failed: ${e}`));
 		/** Double-clicking docked art moves it on: right → below → left → right. */
@@ -422,22 +430,37 @@
 			placeSearchInput(searchPanel ?? null);
 		});
 		const analyzerHeld = () => uiState.testPattern === null && !!playback.now && playback.paused && !uiState.stopped;
+		// Analyzer frames at its refresh rate, never above ~60 fps (the rate levels come at, whatever
+		// the display's): every frame costs WebKitGTK about the same, however little of it changes.
+		const VIZ_FRAME_MS = 1000 / 60;
+		let vizDrawnAt = -Infinity;
+		/** 60 fps frames of falloff owed, fractions carried over (a 144 Hz display draws ~72). */
+		let vizOwed = 0;
 		const stopVizLoop = startRenderLoop(
 			(nowMs) => {
 				const on = uiState.visMode === 'analyzer' && sprites.size > 0;
 				vizCanvas.style.display = on ? 'block' : 'none';
 				if (!on) return;
+				const since = nowMs - vizDrawnAt;
+				// A few ms short still counts: frames land a little early or late.
+				if (since < VIZ_FRAME_MS * uiState.vizRefresh - 4) return;
+				vizDrawnAt = nowMs;
 				const ctx = prepareCanvas(vizCanvas, VIS_POS.w, VIS_POS.h);
 				if (!ctx) return;
 				ctx.translate(-VIS_POS.x, -VIS_POS.y);
 				// Paused, the bars hold where they were, as Winamp's do, rather than falling (a test
-				// pattern picked in the menu keeps moving).
-				drawAnalyzer(ctx, viscolor, analyzerColumns(nowMs), analyzerHeld());
+				// pattern picked in the menu keeps moving). Falloff by the time gone, not the frames.
+				vizOwed = Math.min(8, vizOwed + since / VIZ_FRAME_MS);
+				const steps = Math.floor(vizOwed);
+				vizOwed -= steps;
+				drawAnalyzer(ctx, viscolor, analyzerColumns(nowMs), analyzerHeld(), steps);
 			},
 			(nowMs) => uiState.visMode === 'analyzer' && !analyzerHeld() && analyzerMoving(analyzerColumns(nowMs))
 		);
 
 		return () => {
+			gone = true;
+			stopOpenedSkins?.();
 			stopLoop();
 			stopVizLoop();
 			clearInterval(audioTimer);

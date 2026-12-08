@@ -541,6 +541,7 @@ export async function restorePrefs() {
 	uiState.timeRemaining = pref('timeRemaining', false);
 	uiState.visMode = pref('visMode', 'analyzer');
 	uiState.vizLevels = pref('vizLevels', 'winamp');
+	uiState.vizRefresh = pref('vizRefresh', 1);
 	Object.assign(uiState.eq, pref('eq', {}));
 	uiState.lyrics.zoom = pref('lyricsZoom', 1);
 	uiState.startInWinamp = pref('startInWinamp', true);
@@ -650,6 +651,13 @@ export function setVizLevels(levels) {
 	uiState.vizLevels = levels;
 	savePref('vizLevels', levels);
 	api.setVizLevels(levels).catch(log('analyzer levels'));
+}
+
+/** The analyzer's refresh rate, as a divisor of full: 1, 2, 4 or 8. @param {number} divisor */
+export function setVizRefresh(divisor) {
+	uiState.vizRefresh = divisor;
+	savePref('vizRefresh', divisor);
+	api.setVizDisplay(uiState.visMode !== 'off', divisor).catch(log('analyzer refresh rate'));
 }
 
 /** "Always start in Winamp mode": read by Rust's `show_main` at the next launch. */

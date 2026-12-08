@@ -5,7 +5,7 @@
     import {
         PlayIcon,
         MoreVerticalIcon,
-        ShuffleIcon,
+        ArrowDown01Icon,
         PlayListAddIcon,
         Radio02Icon,
         ArrowUpNarrowWideIcon,
@@ -17,19 +17,20 @@
     } from "@hugeicons/core-free-icons";
     import TrackRow from "$lib/components/TrackRow.svelte";
     import TrackColumns, { chosen } from "$lib/components/TrackColumns.svelte";
-    import { availableColumns } from "$lib/trackcolumns";
+    import { availableColumns, fitColumns } from "$lib/trackcolumns";
     import TrackSelectionBar from "$lib/components/TrackSelectionBar.svelte";
     import TrackSelectButton from "$lib/components/TrackSelectButton.svelte";
     import { trackSelection } from "$lib/selection.svelte";
     import TrackFilter, {
         filterTracks,
     } from "$lib/components/TrackFilter.svelte";
-    import TrackRowSkeleton from "$lib/components/TrackRowSkeleton.svelte";
+    import LimusicLoader from "$lib/components/LimusicLoader.svelte";
     import Shelf from "$lib/components/Shelf.svelte";
     import ErrorState from "$lib/components/ErrorState.svelte";
     import ArtistLine from "$lib/components/ArtistLine.svelte";
+    import ShuffleMark from "$lib/components/ShuffleMark.svelte";
+    import ShuffleMenu from "$lib/components/ShuffleMenu.svelte";
     import ExplicitIcon from "$lib/components/ExplicitIcon.svelte";
-    import { Skeleton } from "$lib/components/ui/skeleton";
     import * as api from "$lib/api";
     import type { AlbumPage, BrowseItem } from "$lib/api";
     import {
@@ -41,6 +42,8 @@
         playback,
         openAddManyToPlaylist,
         playFrom,
+        shuffleFrom,
+        shuffleModeFor,
         startRadio,
         toast,
         noteLibrary,
@@ -72,7 +75,8 @@
     const selection = trackSelection(() => album?.items ?? [], () => shown, () => `${auth.epoch}:${id}`);
     // The optional columns (`TrackColumns`). Album is never one here: every row would repeat the title.
     const availCols = $derived(availableColumns(album?.items ?? [], true));
-    const cols = $derived(availCols.filter((c) => chosen.list.includes(c)));
+    let listPx = $state(0);
+    const cols = $derived(fitColumns(availCols.filter((c) => chosen.list.includes(c)), listPx));
     // A local album has no YouTube playlist behind it: nothing to save or add to a playlist.
     // Playing, shuffling and Shortcuts all work exactly the same.
     const isLocal = $derived(api.isLocalId(id));
@@ -94,6 +98,13 @@
         try {
             const fresh = await api.getAlbum(aid);
             if (aid !== id) return; // superseded by navigation — drop the stale response
+            // YouTube took this album down and re-released it (#797): open the new one at its own
+            // address, so saving, sharing and Recently played all get the id that still works.
+            if (fresh.movedTo) {
+                putCached(`album:${fresh.movedTo}`, fresh);
+                await goto(`/album/${encodeURIComponent(fresh.movedTo)}`, { replaceState: true });
+                return;
+            }
             album = fresh;
             putCached(key, fresh);
         } catch (e) {
@@ -152,11 +163,16 @@
         menuOpen = false;
         startRadio("playlist", album.playlistId, album.title);
     }
-    function shuffle() {
+    // Dynamic shuffle draws on the album's audio playlist radio; a local album has none.
+    const dynamicOffered = $derived(!isLocal && !!album?.playlistId);
+    const shuffleMode = $derived(shuffleModeFor(album?.playlistId));
+    function shuffle(mode: "on" | "dynamic") {
         if (!album?.items.length) return;
         menuOpen = false;
         // Real order + shuffle flag — the backend shuffles (fresh each time, restorable).
-        playFrom(asItem(), album.items, null, album.playlistId, true);
+        if (dynamicOffered) shuffleFrom(mode, asItem(), album.items, album.playlistId);
+        // No menu here, so the button keeps meaning "shuffle this from the top", playing or not.
+        else playFrom(asItem(), album.items, null, album.playlistId, true);
     }
     // Saved on YouTube (signed in) or on this machine (signed out, and anything saved before the
     // user ever signed in). The button reads both, so a local save can't show as "Save to library"
@@ -220,25 +236,7 @@
 </script>
 
 {#if loading}
-    <div class="flex flex-col gap-5 p-6 pt-10">
-        <div class="flex items-end gap-5">
-            <Skeleton class="h-28 w-28 shrink-0 rounded-xl" />
-            <div class="flex-1 space-y-3">
-                <Skeleton class="h-3 w-16 rounded" />
-                <Skeleton class="h-10 w-1/2 rounded-lg" />
-                <Skeleton class="h-4 w-40 rounded" />
-            </div>
-        </div>
-        <div class="flex gap-3">
-            <Skeleton class="h-11 w-28 rounded-full" />
-            <Skeleton class="h-11 w-28 rounded-full" />
-        </div>
-    </div>
-    <div class="p-6 pt-2">
-        {#each Array(8) as _, i (i)}
-            <TrackRowSkeleton hideThumb />
-        {/each}
-    </div>
+    <div class="flex h-full items-center justify-center"><LimusicLoader /></div>
 {:else if error}
     <div class="p-6"><ErrorState message={error} onRetry={() => load(id)} /></div>
 {:else if album}
@@ -350,13 +348,22 @@
                 >
                     <HugeiconsIcon icon={PlayIcon} class="h-4 w-4" /> {t("player.play")}
                 </button>
-                <button
-                    class="flex cursor-pointer items-center gap-2 rounded-full border px-5 py-2.5 text-sm font-semibold transition hover:bg-accent/10 disabled:opacity-50"
-                    onclick={shuffle}
+                <!-- Opens the Shuffle / Dynamic shuffle menu where dynamic is on offer; the chevron
+                     says so before the click. -->
+                <ShuffleMenu
+                    dynamic={dynamicOffered}
+                    active={shuffleMode}
+                    onpick={shuffle}
+                    label={t("common.shuffle")}
                     disabled={!album.items.length}
+                    class="flex cursor-pointer items-center gap-2 rounded-full border px-5 py-2.5 text-sm font-semibold transition hover:bg-accent/10 disabled:opacity-50"
                 >
-                    <HugeiconsIcon icon={ShuffleIcon} class="h-4 w-4" /> {t("common.shuffle")}
-                </button>
+                    <ShuffleMark dynamic={shuffleMode === "dynamic"} class="h-4 w-4" />
+                    {t("common.shuffle")}
+                    {#if dynamicOffered}
+                        <HugeiconsIcon icon={ArrowDown01Icon} class="-mr-1 h-3.5 w-3.5 text-muted-foreground" />
+                    {/if}
+                </ShuffleMenu>
                 <!-- Local albums are already in the Local tab; everything else is savable, signed
                      in or not. -->
                 {#if !isLocal}
@@ -485,9 +492,8 @@
     <div class="content-in p-6 pt-2">
         <TrackSelectionBar {selection} from={album.title} />
         {#if shown.length}
-            <!-- A size container: the columns' widths read it (`trackcolumns.ts`). The selection
-                 bar stays outside, `position: fixed` would resolve against it. -->
-            <div class="@container">
+            <!-- Its width decides which columns fit (`fitColumns`). -->
+            <div bind:clientWidth={listPx}>
                 <TrackColumns available={availCols} columns={cols} selecting={selection.active} />
                 {#each shown as item, i (JSON.stringify([item.video_id, i]))}
                     <TrackRow

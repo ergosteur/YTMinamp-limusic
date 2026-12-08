@@ -40,6 +40,11 @@ pub fn has_proxy() -> bool {
     PROXY.get().is_some()
 }
 
+/// The proxy setting itself, for an mpv built after startup (the Recap's preview player).
+pub fn proxy() -> Option<&'static str> {
+    PROXY.get().map(String::as_str)
+}
+
 /// The proxy setting in the one shape a webview takes: `http://` or `socks5://` with an explicit
 /// port. Anything else fails the window build in `tauri-runtime-wry` (`parse_proxy_url`), so it
 /// leaves the webviews on the system proxy instead. Credentials do not reach WebView2, which wry
@@ -104,6 +109,29 @@ pub fn client() -> &'static reqwest::Client {
         }
         b.build().unwrap_or_default()
     })
+}
+
+/// Whether YouTube Music answers at all. Any status counts, only getting no reply means the
+/// network is down.
+pub async fn network_reachable() -> bool {
+    client()
+        .head("https://music.youtube.com/")
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// Waits about a minute for [`network_reachable`], probing again on a backoff. Returns false if
+/// the network never came up.
+pub async fn wait_for_network() -> bool {
+    for delay in [0, 2, 4, 8, 15, 30] {
+        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        if network_reachable().await {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 	// double-click or Apply switches to it; arrow keys move and the preview follows.
 	import { onMount } from 'svelte';
 	import { listen } from '@tauri-apps/api/event';
-	import { ask, open } from '@tauri-apps/plugin-dialog';
+	import { open } from '@tauri-apps/plugin-dialog';
 	import * as api from '$lib/api';
 	import { logUi } from '$lib/errlog';
 	import { decodeAllSprites } from '../skin/render/spritesheet.js';
@@ -14,6 +14,7 @@
 	import { followDoubleSize, onScale, pinOneToOnePixels, prepareCanvas } from '../skin/pixels.js';
 	import { loadSkin } from '../skin/skinApi.js';
 	import { frameMouse } from '../skin/frameWindow.js';
+	import { ASK_PREF, installSkin } from '../skin/installSkin.js';
 	import { isLit, setActivePart } from '../skin/focus.js';
 	import { PREVIEW, drawPreview, groupOf, groupsOf, loadPreview, requestSkin, thumbnail } from '../skin/skinBrowser.js';
 
@@ -115,22 +116,13 @@
 		apply(skin.path);
 	}
 
-	/** As the Skins menu's Load skin…: copied into the skins folder, asking before replacing. */
+	/** As the Skins menu's Load skin…: checked, asked about, copied into the skins folder. */
 	async function loadFromDisk() {
 		const file = await open({ title: 'Load Winamp skin', filters: [{ name: 'Winamp skins', extensions: ['wsz', 'zip'] }] });
 		if (typeof file !== 'string') return;
-		const fileName = (/** @type {string} */ p) => p.split(/[\\/]/).pop()?.toLowerCase();
-		// Only the top of the folder: that's where it's copied to.
-		const same = skins.find((s) => s.path && !s.folder && fileName(s.path) === fileName(file) && s.path !== file);
-		const replace =
-			!!same &&
-			(await ask(`A skin named “${same.name}” is already in the skins folder. Replace it?`, {
-				title: 'Load Winamp skin',
-				kind: 'warning'
-			}));
-		if (same && !replace) return;
 		try {
-			const path = await api.importWszSkin(file, replace);
+			const path = await installSkin(file);
+			if (!path) return;
 			await refresh();
 			picked = path;
 			scrollToPicked();
@@ -139,6 +131,11 @@
 			status = `Couldn’t load it: ${e}`;
 		}
 	}
+
+	/** "Ask before installing skins": every way of installing one reads it (installSkin.js). */
+	let askInstall = $state(true);
+	const saveAsk = () =>
+		api.setWinampPrefs({ [ASK_PREF]: askInstall }).catch((e) => (status = `Couldn’t save that: ${e}`));
 
 	/** Winamp's buttons under the list and preview. @type {[string, () => unknown][]} */
 	const buttons = [
@@ -200,6 +197,10 @@
 		refresh()
 			.then(scrollToPicked)
 			.catch((e) => (status = `Couldn’t read the skins folder: ${e}`));
+		api.winampPrefs().then(
+			(prefs) => (askInstall = prefs[ASK_PREF] !== false),
+			(e) => logUi('warn', `skin browser prefs failed: ${e}`)
+		);
 		window.addEventListener('focus', draw);
 		window.addEventListener('blur', draw);
 		window.addEventListener('resize', draw);
@@ -249,6 +250,8 @@
 			if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 's') {
 				e.preventDefault();
 				close();
+			} else if (e.target instanceof HTMLInputElement && e.target.type === 'checkbox') {
+				return;
 			} else if (e.target !== searchBox && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
 				searchBox?.focus();
 			} else if (e.target !== searchBox && (e.key === 'Escape' || e.key.startsWith('Arrow') || e.key === 'Enter')) {
@@ -384,6 +387,10 @@
 					onclick={() => action()}>{text}</button
 				>
 			{/each}
+			<label class="ml-auto flex items-center gap-1" title="A skin replacing another of the same name is always asked about">
+				<input type="checkbox" bind:checked={askInstall} onchange={saveAsk} style:accent-color={pledit.selectedBg ?? '#0000c6'} />
+				Ask before installing skins
+			</label>
 		</div>
 	</div>
 </div>

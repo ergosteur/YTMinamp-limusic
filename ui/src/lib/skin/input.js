@@ -56,6 +56,7 @@ import { onFrame } from './frameWindow.js';
 import { EQ_BANDS, eqHit, eqValueAt } from './render/equalizer.js';
 import { ART_SIDE_H, ART_TALL_H, LIBRARY_MAX_W, LIBRARY_MIN_W, LYRICS_MAX_W, LYRICS_MIN_W, artCanBeTall } from './layout.js';
 import { savePref } from './prefs.js';
+import { setVizDisplay } from '$lib/api';
 import { setActivePart } from './focus.js';
 import { showAbout } from './menu.js';
 import { clickRow, selectOnly } from './selection.js';
@@ -171,6 +172,8 @@ export function toggleTimeRemaining() {
 export function toggleVisualizer() {
 	uiState.visMode = uiState.visMode === 'analyzer' ? 'off' : 'analyzer';
 	savePref('visMode', uiState.visMode);
+	// Off, Rust stops reading and sending levels (unless MilkDrop wants them).
+	setVizDisplay(uiState.visMode !== 'off', uiState.vizRefresh).catch((e) => console.error('analyzer on/off', e));
 }
 
 /** @param {HTMLCanvasElement} canvas @param {MouseEvent} event */

@@ -229,8 +229,10 @@ pub async fn playback_data(video_id: &str, url: &str) -> Result<PlaybackData, Re
         artists: None,
         duration: None,
         is_video: Some(false),
+        is_episode: Some(false),
         thumbnail: None,
         stream_client: "radio".to_owned(),
+        live: false,
     })
 }
 

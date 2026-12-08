@@ -28,12 +28,13 @@ Requires: %{conf_get bundle.linux.rpm.depends.join()}
 
 %install
 install -Dm755 %{bin} %{buildroot}%{_bindir}/ytminamp
-# The desktop template, filled in as Tauri does for category Music (it has no MIME types).
-sed -e '/{{[#/]if/d' -e '/{{mime_type}}/d' \
+# The desktop template, filled in as Tauri does for category Music and the file association.
+sed -e '/{{[#/]if/d' -e 's|{{mime_type}}|%{conf_get bundle.fileAssociations[0].mimeType}|' \
     -e 's/{{categories}}/AudioVideo;Audio;Music;/' -e 's/{{comment}}/%{summary}/' \
     -e 's/{{exec}}/ytminamp/g' -e 's/{{icon}}/ytminamp/' \
     %{src}/packaging/linux/ytminamp.desktop > ytminamp.desktop
 install -Dm644 ytminamp.desktop %{buildroot}%{_datadir}/applications/ytminamp.desktop
+install -Dm644 %{src}/packaging/linux/ytminamp-mime.xml %{buildroot}%{_datadir}/mime/packages/ytminamp.xml
 icons=%{src}/src-tauri/icons hicolor=%{buildroot}%{_datadir}/icons/hicolor
 for s in 32x32 64x64 128x128; do
   install -Dm644 $icons/$s.png $hicolor/$s/apps/ytminamp.png
@@ -44,4 +45,5 @@ install -Dm644 $icons/icon.png $hicolor/512x512/apps/ytminamp.png
 %files
 %{_bindir}/ytminamp
 %{_datadir}/applications/ytminamp.desktop
+%{_datadir}/mime/packages/ytminamp.xml
 %{_datadir}/icons/hicolor/*/apps/ytminamp.png

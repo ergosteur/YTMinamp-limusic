@@ -2,9 +2,11 @@
 	import * as Dialog from '$lib/components/ui/dialog';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
+	import { Switch } from '$lib/components/ui/switch';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
 	import {
 		Copy01Icon,
+		Link01Icon,
 		Logout01Icon,
 		Tick02Icon,
 		Cancel01Icon,
@@ -16,11 +18,13 @@
 		ServerStack01Icon,
 		PlusSignIcon
 	} from '@hugeicons/core-free-icons';
+	import LimusicLoader from './LimusicLoader.svelte';
 	import * as api from '$lib/api';
 	import { copyText } from '$lib/clipboard';
 	import { ui, toast } from '$lib/player.svelte';
 	import { lt } from '$lib/lt.svelte';
 	import { t } from '$lib/i18n.svelte';
+	import { makeInvite, makeInviteLink, parseInvite } from '$lib/invite';
 
 	let mode = $state<'join' | 'host'>('join');
 	let name = $state('');
@@ -28,7 +32,7 @@
 	let showServer = $state(false);
 	let inviteInput = $state('');
 	let busy = $state(false);
-	let copied = $state(false);
+	let copied = $state<'' | 'code' | 'link'>('');
 
 	// Seed inputs when the modal opens: remembered name + the persisted server URL. `serverUrl` is
 	// empty on the default server, which is the whole point: the address only appears once the user
@@ -38,7 +42,16 @@
 			name = localStorage.getItem('lt_name') ?? '';
 			serverUrl = lt.serverUrl;
 			showServer = false;
-			copied = false;
+			copied = '';
+		}
+	});
+
+	// A room link opened from outside (see `openRoom` in LinkDialog): Join, with the invite filled in.
+	$effect(() => {
+		if (ui.ltPendingInvite) {
+			mode = 'join';
+			inviteInput = ui.ltPendingInvite;
+			ui.ltPendingInvite = null;
 		}
 	});
 
@@ -48,6 +61,7 @@
 	// What a guest has to be sent. On the default server that is the bare room code and nothing
 	// else; a self-hosted room has to carry its address or the code means nothing.
 	const invite = $derived(makeInvite(lt.serverUrl, lt.roomCode ?? ''));
+	const inviteLink = $derived(makeInviteLink(lt.serverUrl, lt.roomCode ?? ''));
 	// Sitting between "asked to join" and "in the room" — show a waiting state, block re-sends.
 	const waiting = $derived(lt.requesting && lt.role === 'none');
 	const statusLabel = $derived(
@@ -66,34 +80,6 @@
 	/** First letter of a display name, for the participant circles. */
 	function initial(username: string): string {
 		return (username.trim()[0] ?? '?').toUpperCase();
-	}
-
-	// An invite bundles the server + code so a guest only pastes one thing: `<code>@<host>`.
-	// `wss://` and the `/ws` path are implied, so the usual invite stays short and typable.
-	// An empty server is the built-in default, which the backend fills in, so that invite is the
-	// bare code: a host on the default never shares a hostname, and a guest never types one.
-	function makeInvite(server: string, code: string): string {
-		if (!server) return code;
-		return code + '@' + server.replace(/^wss:\/\//, '').replace(/\/ws$/, '');
-	}
-	function parseInvite(raw: string): { server: string; code: string } | null {
-		const s = raw.trim();
-		// Invites minted before 0.6.5: `LMSC~<base64(server|code)>`.
-		if (s.startsWith('LMSC~')) {
-			try {
-				const [server, code] = atob(s.slice(5)).split('|');
-				return { server: server ?? '', code: (code ?? '').toUpperCase() };
-			} catch {
-				return null;
-			}
-		}
-		const at = s.lastIndexOf('@');
-		// A bare room code: reuse whatever server we last connected to.
-		if (at < 0) return { server: '', code: s.toUpperCase() };
-		let server = s.slice(at + 1);
-		if (!/^wss?:\/\//.test(server)) server = 'wss://' + server;
-		if (!server.replace(/^wss?:\/\//, '').includes('/')) server += '/ws';
-		return { server, code: s.slice(0, at).toUpperCase() };
 	}
 
 	/** The default is stored as empty, so typing it in by hand still mints bare invites. */
@@ -145,11 +131,11 @@
 		await api.ltLeave();
 	}
 
-	function copyInvite() {
-		copyText(invite).then(
+	function copy(what: 'code' | 'link') {
+		copyText(what === 'link' ? inviteLink : invite).then(
 			() => {
-				copied = true;
-				setTimeout(() => (copied = false), 1600);
+				copied = what;
+				setTimeout(() => (copied = ''), 1600);
 			},
 			() => toast.error(t('dialogs.listen_together.invite_copy_failed'))
 		);
@@ -173,7 +159,7 @@
 		{#if waiting}
 			<!-- Asked to join / creating — waiting on the room. -->
 			<div class="flex min-w-0 flex-col items-center gap-4 py-12">
-				<div class="h-9 w-9 animate-spin rounded-full border-2 border-muted border-t-primary"></div>
+				<LimusicLoader />
 				<p class="text-center text-sm text-muted-foreground">
 					{lt.status === 'connecting'
 						? t('dialogs.listen_together.connecting')
@@ -324,15 +310,33 @@
 						</div>
 					{/if}
 
-					<Button variant="outline" size="sm" class="mt-4 w-full" onclick={copyInvite}>
-						<!-- icon swap via altIcon/showAlt: `icon` is frozen at mount -->
-						<HugeiconsIcon icon={Copy01Icon} altIcon={Tick02Icon} showAlt={copied} class="h-4 w-4" />
-						{copied
-							? t('dialogs.listen_together.copied')
-							: onCustomServer
-								? t('dialogs.listen_together.copy_invite')
-								: t('dialogs.listen_together.copy_code')}
-					</Button>
+					<div class="mt-4 flex gap-2">
+						<Button variant="outline" size="sm" class="flex-1" onclick={() => copy('code')}>
+							<!-- icon swap via altIcon/showAlt: `icon` is frozen at mount -->
+							<HugeiconsIcon
+								icon={Copy01Icon}
+								altIcon={Tick02Icon}
+								showAlt={copied === 'code'}
+								class="h-4 w-4"
+							/>
+							{copied === 'code'
+								? t('dialogs.listen_together.copied')
+								: onCustomServer
+									? t('dialogs.listen_together.copy_invite')
+									: t('dialogs.listen_together.copy_code')}
+						</Button>
+						<Button variant="outline" size="sm" class="flex-1" onclick={() => copy('link')}>
+							<HugeiconsIcon
+								icon={Link01Icon}
+								altIcon={Tick02Icon}
+								showAlt={copied === 'link'}
+								class="h-4 w-4"
+							/>
+							{copied === 'link'
+								? t('dialogs.listen_together.copied')
+								: t('dialogs.listen_together.copy_link')}
+						</Button>
+					</div>
 					<p class="mt-2 text-xs text-muted-foreground">
 						{t('dialogs.listen_together.share_hint')}
 					</p>
@@ -420,14 +424,14 @@
 									{#if isHost && u.user_id !== lt.myId}
 										<!-- Revealed on hover, but always in the tab order and always named. -->
 										<button
-											class="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground opacity-0 transition hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+											class="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground opacity-0 transition hover:bg-muted hover:text-foreground focus-visible:shown group-hover:shown"
 											onclick={() => api.ltTransferHost(u.user_id)}
 										>
 											<HugeiconsIcon icon={Exchange01Icon} class="h-4 w-4" />
 											<span class="sr-only">{t('dialogs.listen_together.make_host')}</span>
 										</button>
 										<button
-											class="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground opacity-0 transition hover:bg-muted hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
+											class="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground opacity-0 transition hover:bg-muted hover:text-destructive focus-visible:shown group-hover:shown"
 											onclick={() => api.ltKick(u.user_id)}
 										>
 											<HugeiconsIcon icon={UserRemove01Icon} class="h-4 w-4" />
@@ -477,7 +481,32 @@
 
 				<!-- Footer actions -->
 				<div class="flex items-center gap-2 border-t pt-3">
-					{#if !isHost}
+					{#if isHost}
+						<div class="flex min-w-0 flex-col gap-2">
+							<!-- Remembered across rooms; turning it on also lets in whoever is waiting. -->
+							<label
+								class="flex min-w-0 cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground"
+							>
+								<Switch
+									size="sm"
+									checked={lt.autoAdmit}
+									onCheckedChange={(on) => api.ltSetAutoAdmit(on)}
+								/>
+								{t('dialogs.listen_together.auto_admit')}
+							</label>
+							<!-- Remembered too. Guests' controls run on this app, which stays the room's clock. -->
+							<label
+								class="flex min-w-0 cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground"
+							>
+								<Switch
+									size="sm"
+									checked={lt.allowGuests}
+									onCheckedChange={(on) => api.ltSetAllowGuests(on)}
+								/>
+								{t('dialogs.listen_together.allow_guests')}
+							</label>
+						</div>
+					{:else}
 						<Button variant="ghost" size="sm" onclick={() => api.ltRequestSync()}>
 							<HugeiconsIcon icon={RefreshIcon} class="h-4 w-4" />
 							{t('dialogs.listen_together.resync')}

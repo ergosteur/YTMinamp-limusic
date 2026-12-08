@@ -11,7 +11,14 @@ fn main() {
     let mut failed = 0;
     for path in &paths {
         let name = path.file_name().unwrap().to_string_lossy();
-        match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| skin::load(&b).map_err(|e| e.to_string())) {
+        let read = std::fs::read(path).map_err(|e| e.to_string());
+        // The check an install makes, besides the load every skin gets.
+        match read.as_ref().map(|b| skin::check(b)) {
+            Ok(Ok(undrawn)) if !undrawn.is_empty() => println!("warn  {name}: can't draw {}", undrawn.join(", ")),
+            Ok(Err(e)) => println!("REJECT {name}: {e}"),
+            _ => {}
+        }
+        match read.and_then(|b| skin::load(&b).map_err(|e| e.to_string())) {
             Ok(skin) => {
                 let mut missing: Vec<_> = ["gen", "eqmain", "pledit", "text"]
                     .into_iter()

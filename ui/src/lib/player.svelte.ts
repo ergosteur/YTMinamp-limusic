@@ -10,9 +10,11 @@ import type {
 	NowPlaying,
 	QueueState,
 	Rating,
-	SongItem
+	SongItem,
+	WebRecovery
 } from './api';
 import { applyLtState, lt } from './lt.svelte';
+import { applyLinkState, link } from './link.svelte';
 import { clearCached, invalidateCached, LIBRARY_SONGS_KEY } from './pagecache';
 import * as pl from './personal';
 import type { Personal } from './personal';
@@ -20,6 +22,7 @@ import { appearance } from './theme.svelte';
 import { currentLocale, pushLocaleToRust, t } from './i18n.svelte';
 import { friendlyNetError, isUnreachable } from './neterr';
 import { whenBackOnline } from './reconnect';
+import { holdCounter } from './hold';
 import { parseScrobbleConfig } from './scrobble';
 
 export const playback = $state({
@@ -33,10 +36,12 @@ export const playback = $state({
 	positionAt: 0,
 	duration: 0,
 	volume: 100,
-	// Tempo + pitch ("Advanced"). Frontend-owned because nothing persists them: mpv starts at
-	// 1.0 / 0 every launch and so does this, so the two can't drift apart.
+	// Session effects, seeded from the backend and mirrored between windows. Never persisted.
 	speed: 1,
 	semitones: 0,
+	// Session-only: mpv starts without it every launch.
+	karaoke: false,
+	reverb: { ...api.DEFAULT_REVERB },
 	// Rating of the current track — seeded from its real `likeStatus` on each change, then
 	// optimistic on toggle. Owned here rather than in `ratings` below because the mini player is a
 	// separate webview with its own module instance: the backend reseed is what keeps them agreeing.
@@ -50,6 +55,247 @@ export const playback = $state({
  * gapless advance looks exactly like a user play from the `now-playing` event alone.
  */
 export const np = $state({ open: false, tab: 'queue' as 'queue' | 'lyrics' | 'comments' });
+
+/** Which views are fully over the routed page: set once a view's fly or fade in is done, cleared
+ *  when its way out starts. While either holds, the layout takes the page out of rendering. */
+export const pageCover = $state({ player: false, theater: false, recap: false });
+
+export const karaokeStatus = $state({
+	state: 'off' as 'off' | 'needs-model' | 'preparing' | 'ready' | 'error' | 'too-long',
+	progress: undefined as number | undefined,
+	code: undefined as api.KaraokeErrorCode | undefined
+});
+
+export const karaokeQueue = $state<{ slots: api.KaraokeQueueSlot[] }>({ slots: [] });
+
+export type KaraokeTrackState = {
+	state: 'off' | 'needs-model' | 'preparing' | 'ready' | 'error' | 'too-long';
+	progress?: number;
+	code?: api.KaraokeErrorCode | undefined;
+	/** Seconds until this track is ready, from how fast its progress has been moving. */
+	etaSecs?: number;
+};
+
+const karaokeByTrack = $state<Record<string, KaraokeTrackState>>({});
+
+/** Tracks whose instrumental is already playing while the rest of it is still being made
+ *  (`karaoke-streaming`): for the listener the vocals are gone, so they read as ready. */
+const karaokeStreaming = $state<Record<string, boolean>>({});
+
+/** Where each preparing track's clock started: the first progress we saw, and when. Not state:
+ *  only the estimate it produces is shown. */
+const karaokeEtaStart: Record<string, { at: number; progress: number; last: number }> = {};
+
+/** The estimate needs a few percent of movement before it means anything; earlier than that it
+ *  swings between "1 minute" and "20 minutes". */
+function karaokeEta(videoId: string, progress: number | undefined): number | undefined {
+	if (progress === undefined) return undefined;
+	const now = Date.now();
+	const start = karaokeEtaStart[videoId];
+	// A restarted job (switched quality, retried, or cancelled and wanted again, which sends no
+	// event of its own) counts from zero again. Progress arrives once per chunk: about 2 s apart on
+	// Light and 6 s on Best on a CPU, so a 30 s silence means the job stopped in between.
+	if (!start || progress < start.progress || now - start.last > 30_000) {
+		karaokeEtaStart[videoId] = { at: now, progress, last: now };
+		return undefined;
+	}
+	start.last = now;
+	const moved = progress - start.progress;
+	if (moved < 0.03) return undefined;
+	return (((now - start.at) / 1000) * (1 - progress)) / moved;
+}
+
+/** One track's karaoke state, for the panel's rows. Reactive when read inside `$derived`. */
+export function karaokeTrack(videoId: string | undefined): KaraokeTrackState | undefined {
+	return videoId ? karaokeByTrack[videoId] : undefined;
+}
+
+function syncKaraokeStatus() {
+	const id = playback.now?.videoId;
+	const entry = id ? karaokeByTrack[id] : undefined;
+	if (id && karaokeStreaming[id] && (!entry || entry.state === 'preparing')) {
+		karaokeStatus.state = 'ready';
+		karaokeStatus.progress = undefined;
+		karaokeStatus.code = undefined;
+	} else if (entry) {
+		karaokeStatus.state = entry.state;
+		karaokeStatus.progress = entry.progress;
+		karaokeStatus.code = entry.code;
+	} else {
+		karaokeStatus.state = playback.karaoke ? 'preparing' : 'off';
+		karaokeStatus.progress = undefined;
+		karaokeStatus.code = undefined;
+	}
+}
+
+function hasKaraokeError(): boolean {
+	return karaokeStatus.state === 'error' || Object.values(karaokeByTrack).some((e) => e.state === 'error');
+}
+
+export type KaraokeModelState = {
+	installed: boolean;
+	downloading: boolean;
+	downloaded: number;
+	total: number;
+	error: api.KaraokeModelErrorCode | undefined;
+};
+
+export const karaokeModels = $state<Record<api.KaraokeModelId, KaraokeModelState>>({
+	light: { installed: false, downloading: false, downloaded: 0, total: 0, error: undefined },
+	balanced: { installed: false, downloading: false, downloaded: 0, total: 0, error: undefined },
+	best: { installed: false, downloading: false, downloaded: 0, total: 0, error: undefined }
+});
+
+export const karaokeSelection = $state<{ model: api.KaraokeModelId }>({ model: 'light' });
+
+/** Re-reads whether each tier is downloaded, and its download size. One failing leaves the others
+ *  alone; the download itself reports its own errors. */
+export async function refreshKaraokeModels(): Promise<void> {
+	await Promise.all(
+		(Object.keys(karaokeModels) as api.KaraokeModelId[]).map(async (id) => {
+			try {
+				const s = await api.karaokeModelStatus(id);
+				if (!s) return;
+				karaokeModels[id].installed = s.installed;
+				karaokeModels[id].downloading = s.downloading;
+				karaokeModels[id].total = s.sizeBytes;
+			} catch {
+				// Advisory.
+			}
+		})
+	);
+}
+
+export const karaokeConsent = $state({ open: false, model: 'light' as api.KaraokeModelId, enableAfter: false });
+
+/**
+ * Why karaoke can't run here, from the backend's last attempt to start it (`reason` is an en.json
+ * `karaoke.unavailable.*` key). Unknown until karaoke is first tried or Settings asks: nothing is
+ * probed at launch.
+ */
+export const karaokeAvailability = $state({
+	reason: undefined as api.KaraokeUnavailableReason | undefined,
+	processor: undefined as 'gpu' | 'cpu' | undefined,
+	device: 'auto' as api.KaraokeDevice,
+	gpuSupported: false,
+	autoSupported: false
+});
+
+export function applyKaraokeStatus(s: api.KaraokeEngineStatus) {
+	karaokeAvailability.reason = s.availability === 'unavailable' ? s.reason : undefined;
+	karaokeAvailability.processor = s.processor;
+	karaokeAvailability.device = s.device;
+	karaokeAvailability.gpuSupported = s.gpuSupported;
+	karaokeAvailability.autoSupported = s.autoSupported;
+}
+
+export async function refreshKaraokeAvailability(): Promise<void> {
+	try {
+		const s = await api.karaokeEngineStatus();
+		applyKaraokeStatus(s);
+	} catch {
+		// Status is advisory; the toggle itself still reports errors.
+	}
+}
+
+export async function setKaraokeDevice(device: api.KaraokeDevice): Promise<boolean> {
+	const prev = karaokeAvailability.device;
+	karaokeAvailability.device = device;
+	try {
+		await api.karaokeDeviceSet(device);
+		const s = await api.karaokeEngineStatus();
+		applyKaraokeStatus(s);
+		return true;
+	} catch {
+		karaokeAvailability.device = prev;
+		toast.error(t('karaoke.settings.device_failed'));
+		return false;
+	}
+}
+
+function karaokeDownloadErrorCode(e: unknown): api.KaraokeModelErrorCode {
+	const s = String(e);
+	return s === 'network' || s === 'verify' || s === 'disk' ? s : 'failed';
+}
+
+export function confirmKaraokeModelDownload(model?: api.KaraokeModelId) {
+	const target = model ?? karaokeConsent.model ?? karaokeSelection.model;
+	if (karaokeModels[target]?.installed) {
+		karaokeConsent.open = false;
+		if (karaokeSelection.model !== target) {
+			api.karaokeModelSet(target)
+				.then(() => {
+					karaokeSelection.model = target;
+				})
+				.catch((e) => toast.error(String(e)));
+		}
+		return;
+	}
+	karaokeModels[target].error = undefined;
+	api.karaokeModelDownload(target).catch((e) => {
+		const s = String(e);
+		if (s !== 'cancelled') {
+			const code = karaokeDownloadErrorCode(e);
+			karaokeModels[target].error = code;
+			toast.error(t(`karaoke.download_error.${code}`));
+		}
+		karaokeModels[target].downloading = false;
+	});
+}
+
+export function cancelKaraokeModelDownload() {
+	karaokeConsent.open = false;
+	api.karaokeModelCancel().catch((e) => {
+		toast.error(String(e));
+	});
+}
+
+export async function deleteKaraokeModel(model: api.KaraokeModelId) {
+	try {
+		await api.karaokeModelDelete(model);
+		toast.success(t('karaoke.settings.deleted'));
+	} catch (e) {
+		const errStr = String(e);
+		if (errStr.includes('in_use')) {
+			toast.error(t('karaoke.settings.delete_in_use'));
+		} else {
+			toast.error(t('karaoke.settings.delete_failed'));
+		}
+	} finally {
+		void refreshKaraokeModels();
+	}
+}
+
+export function dismissKaraokeConsent() {
+	karaokeConsent.open = false;
+	karaokeConsent.enableAfter = false;
+}
+
+/** Switch the quality tier. One that isn't downloaded yet opens setup for it; once it arrives,
+ *  karaoke stays as it was (on stays on, now with the new tier). Settings and the player bar's
+ *  panel both come through here. */
+export async function chooseKaraokeModel(model: api.KaraokeModelId): Promise<void> {
+	if (!karaokeModels[model]?.installed) {
+		karaokeConsent.model = model;
+		karaokeConsent.enableAfter = playback.karaoke;
+		karaokeConsent.open = true;
+		return;
+	}
+	const prev = karaokeSelection.model;
+	karaokeSelection.model = model;
+	try {
+		await api.karaokeModelSet(model);
+		applyKaraokeStatus(await api.karaokeEngineStatus());
+	} catch {
+		karaokeSelection.model = prev;
+		toast.error(t('karaoke.error.failed'));
+	}
+}
+
+export function openKaraokeSettings(): void {
+	ui.settingsFocus = 'karaoke';
+	ui.settingsOpen = true;
+}
 
 /**
  * Backend settings the app has to know outside the settings modal (which holds the rest in its own
@@ -77,7 +323,9 @@ export const prefs = $state({
 /** Rust drops the upcoming autoplay tracks when this goes off, and tops a short queue up when it
  *  comes on, so the queue shows what will actually play. */
 export function setAutoplay(on: boolean): void {
-	prefs.autoplay = on;
+	// While the bar controls a linked phone, Rust sends this to the phone; ours stays as it is.
+	if (!link.remote) prefs.autoplay = on;
+	playback.queue.autoplay = on;
 	api.setSetting('autoplay', on ? 'true' : 'false').catch((e) => toast.error(String(e)));
 }
 
@@ -102,13 +350,13 @@ const videoUrls = new Map<string, Promise<string | null>>();
  *  because that is already more than the player view's box gets on a 1080p screen. What the window
  *  keeps from the box's height, at the default root font size, mirrors NowPlaying.svelte's two
  *  layouts. Original: `176` is `11rem`, the chrome above and below the box (the `--vid` calc).
- *  New layout: `344` is the titlebar and the player bar (~110), the view's top row and padding
- *  (80), and the title block under the picture (9.5rem, `VIDEO_SIDE`). If any of those changes
- *  height, this does. */
+ *  New layout: `368` is the titlebar and the player bar (~110), the view's top row and padding
+ *  (80), and the lyric line and title block under the picture (11rem, `VIDEO_SIDE`). If any of
+ *  those changes height, this does. */
 export function wantedVideoHeight() {
 	const px = appearance.classicPlayer
 		? (window.innerHeight - 176) * 0.85
-		: window.innerHeight - 344;
+		: window.innerHeight - 368;
 	return [360, 480, 720].find((h) => h >= px) ?? 720;
 }
 
@@ -183,6 +431,7 @@ function resetLibraryForAccount() {
 	libraryGeneration++;
 	library.items = [];
 	savedIn.map = {};
+	savedIn.readOnly = [];
 	library.loaded = false;
 	library.loading = false;
 	library.error = null;
@@ -360,7 +609,11 @@ export function bumpLibraryTrackCount(playlistId: string, delta: number) {
  * draw the "saved" checkmark, so every add and remove patches it in place: waiting for the next
  * crawl would leave the row lying about a playlist the user just put it in.
  */
-export const savedIn = $state({ map: {} as Record<string, string[]> });
+export const savedIn = $state({
+	map: {} as Record<string, string[]>,
+	/** Library playlists the crawl found you can't edit, which the add-to-playlist picker hides. */
+	readOnly: [] as string[]
+});
 
 /**
  * The playlists holding `videoId`, in library order. Resolved against `library.items` rather than
@@ -393,6 +646,16 @@ export async function loadSavedIndex() {
 	const apply = (map: Record<string, string[]>) => {
 		if (generation === libraryGeneration) savedIn.map = map;
 	};
+	// Before the crawl as well as after: a stale index can take a while to re-walk, and the stored
+	// list is right for every playlist that hasn't changed hands since.
+	const applyReadOnly = () =>
+		api
+			.readonlyPlaylists()
+			.then((ids) => {
+				if (generation === libraryGeneration) savedIn.readOnly = ids;
+			})
+			.catch(() => {});
+	await applyReadOnly();
 	await api
 		.playlistIndex()
 		.then(apply)
@@ -401,6 +664,7 @@ export async function loadSavedIndex() {
 		.syncPlaylistIndex()
 		.then(apply)
 		.catch(() => {});
+	await applyReadOnly();
 }
 
 /** Every one of `videoIds` is now in `playlistId`, refused duplicates included: YouTube saying the
@@ -928,18 +1192,92 @@ export function wheelVolume(e: WheelEvent) {
 }
 
 /**
- * Tempo + pitch (the "Advanced" dialog). Applied live, reverted if mpv rejects it: the pitch
- * filter needs a libmpv built with librubberband, and Rust applies pitch first so a rejection
- * leaves neither of them set.
+ * Session effects (the "Advanced" dialog). Show confirmed values while Rust applies an atomic
+ * update; a missing pitch/reverb filter leaves the previous settings intact.
  */
-export function setTempoPitch(speed: number, semitones: number) {
-	const previous = { speed: playback.speed, semitones: playback.semitones };
-	playback.speed = speed;
-	playback.semitones = semitones;
-	api.setPlaybackParams(speed, semitones).catch((e) => {
-		Object.assign(playback, previous);
+export function setTempoPitch(speed: number, semitones: number, reverb = playback.reverb) {
+	return api.setPlaybackParams(speed, semitones, reverb).catch((e) => {
 		toast.error(String(e));
+		playback.reverb = { ...playback.reverb }; // Discard a slider draft if Rust refused it.
 	});
+}
+// playback-effects-check:end
+
+/** The podcast skip (#500), in the episode's own seconds whatever the tempo. Past the end is the
+ *  end, which advances the queue the way finishing the episode would. */
+export const SKIP_SECS = 15;
+export function skipBy(secs: number) {
+	seekTo(playback.position + secs);
+}
+
+/** Seek the playing track to `secs`, clamped to its length. The bar moves at once instead of
+ *  waiting for the next position tick. */
+export function seekTo(secs: number) {
+	const to = Math.max(0, Math.min(secs, playback.duration || Infinity));
+	playback.position = to;
+	playback.positionAt = performance.now();
+	api.seek(to);
+}
+
+function isUnavailableReason(k: string): k is api.KaraokeUnavailableReason {
+	return ['not_installed', 'corrupt', 'vc_runtime', 'load_failed', 'proxy', 'stopped'].includes(k);
+}
+
+export function toggleKaraoke() {
+	const previous = playback.karaoke;
+	const next = !previous;
+	if (next && !karaokeModels[karaokeSelection.model]?.installed) {
+		karaokeConsent.model = karaokeSelection.model;
+		karaokeConsent.enableAfter = true;
+		karaokeConsent.open = true;
+		return;
+	}
+	playback.karaoke = next;
+	if (!next) {
+		for (const k in karaokeByTrack) delete karaokeByTrack[k];
+		for (const k in karaokeStreaming) delete karaokeStreaming[k];
+		karaokeQueue.slots = [];
+		syncKaraokeStatus();
+	}
+	api.setKaraoke(next)
+		.then(() => {
+			if (next) karaokeAvailability.reason = undefined;
+		})
+		.catch((e) => {
+			playback.karaoke = previous;
+			const key = String(e);
+			if (isUnavailableReason(key)) {
+				toast.error(t(`karaoke.unavailable.${key}`));
+			} else {
+				toast.error(t('karaoke.error.failed'));
+			}
+			// Picks up the reason, so the button can show it instead of just failing again.
+			void refreshKaraokeAvailability();
+		});
+}
+
+export async function retryKaraoke(_manual = true): Promise<void> {
+	try {
+		await api.karaokeRetryFailed();
+	} catch {
+		// Never throws
+	}
+}
+
+/**
+ * Play `videoId` from `secs`: a timecode in a comment. The playing track just seeks; one that is
+ * in the queue is jumped to; anything else (comments held on a track that has left the queue)
+ * starts as a song radio. The last two hand the offset to the backend rather than seeking
+ * afterwards, because a seek sent while the new track is still loading hits the old one or fails.
+ */
+export function playAt(videoId: string, secs: number, title?: string) {
+	if (playback.now?.videoId === videoId) return seekTo(secs);
+	const i = playback.queue.items.findIndex((s) => s.video_id === videoId);
+	if (i >= 0) {
+		api.playIndex(i, secs).catch((e) => toast.error(String(e)));
+		return;
+	}
+	startRadio('song', videoId, title, secs);
 }
 
 // Mute *is* volume 0 — no separate flag, so dragging the slider off zero un-mutes for free and the
@@ -1037,11 +1375,53 @@ async function dropDisliked(videoId: string, isNow: boolean) {
 // once, and all three have to agree the moment one of them writes.
 const songLibrary = $state<Record<string, boolean>>({});
 
+type LibraryToggle = NonNullable<SongItem['library']>;
+
+// The toggle for songs whose row came without one, fetched when their menu opens (#680): a search
+// row comes from an anonymous request and has no account to carry one for, and neither do home
+// and artist cards. `null` once YouTube answered without one. Keyed by account as well, since the
+// tokens are the account's.
+const lookedUp = $state<Record<string, LibraryToggle | null>>({});
+const lookingUp = $state<Record<string, true>>({});
+const lookupKey = (song: SongItem) => `${auth.epoch}:${song.video_id}`;
+
+/** The row's own toggle, or one looked up for it. */
+function libraryOf(song: SongItem): LibraryToggle | undefined {
+	return song.library ?? lookedUp[lookupKey(song)] ?? undefined;
+}
+
+/**
+ * Fetch the toggle for a song whose row had none: one signed-in `/next` for the song, whose row for
+ * it carries the same menu as a playlist row. Videos are skipped, since YouTube gives no video one
+ * (0 of 50 radio rows, live-checked 2026-11-16), and so is anything without an account to save to.
+ * A failed lookup is not recorded, so the next open asks again.
+ */
+export async function lookUpSongLibrary(song: SongItem): Promise<void> {
+	const k = lookupKey(song);
+	if (song.library || song.is_video || song.is_upload || api.isLocalId(song.video_id)) return;
+	if (!auth.account?.signedIn || k in lookedUp || lookingUp[k]) return;
+	lookingUp[k] = true;
+	try {
+		lookedUp[k] = (await api.song(song.video_id)).library ?? null;
+		capOverrides(lookedUp);
+	} catch {
+		// Unrecorded: see above.
+	} finally {
+		delete lookingUp[k];
+	}
+}
+
+/** A lookup for this song is in flight: the menu holds the item's place meanwhile. */
+export function songLibraryPending(song: SongItem): boolean {
+	return !!lookingUp[lookupKey(song)];
+}
+
 /** The token for the direction this song can move in, if the row carried one. A menu that offered
  *  only one way (see `LibraryToggle`) runs out after that one write, and the row hides the action
  *  until the list is fetched again — better than a button that answers "token expired". */
 export function songLibraryToken(song: SongItem): string | undefined {
-	return inSongLibrary(song) ? song.library?.remove_token : song.library?.add_token;
+	const library = libraryOf(song);
+	return inSongLibrary(song) ? library?.remove_token : library?.add_token;
 }
 
 /**
@@ -1081,7 +1461,7 @@ export async function removeSongFromLibrary(song: SongItem): Promise<boolean> {
 
 /** In Library ▸ Songs? The row's own menu is the fallback; a write in this session wins. */
 export function inSongLibrary(song: SongItem): boolean {
-	return songLibrary[song.video_id] ?? song.library?.in_library ?? false;
+	return songLibrary[song.video_id] ?? libraryOf(song)?.in_library ?? false;
 }
 
 /**
@@ -1112,6 +1492,21 @@ export function toggleRating(song: SongItem, want: 'like' | 'dislike') {
 }
 
 /**
+ * A play's source, until the queue it starts arrives. The sidebar sorts by last played and marks
+ * the playing playlist off the queue (#646); recorded at the click, the row jumped to the top a
+ * second or more before it turned the accent colour, since Rust sends the queue once the first
+ * track has resolved. Recorded when that queue lands, both happen in the same update.
+ */
+let pendingRecent: { source: BrowseItem; sourceId: string } | null = null;
+
+function landRecent(sourceId?: string | null) {
+	if (!pendingRecent || sourceId !== pendingRecent.sourceId) return;
+	pl.noteRecent(personal, pendingRecent.source);
+	pendingRecent = null;
+	savePersonal();
+}
+
+/**
  * Play a playlist/album/artist and record that it was played, which is what sorts the sidebar and
  * seeds Shortcuts. Every "play these tracks from somewhere" call site goes through this.
  * `sourceId` (playlist/album pages only) points autoplay at that context's radio.
@@ -1124,13 +1519,50 @@ export function playFrom(
 	start: number | null,
 	sourceId?: string,
 	shuffle?: boolean,
-	continuation?: string
+	continuation?: string,
+	dynamic?: boolean
 ) {
-	pl.noteRecent(personal, source);
+	// No source id (On Repeat) or the queue already playing from it: no queue change to wait for.
+	if (!sourceId || playback.queue.sourceId === sourceId) {
+		pendingRecent = null;
+		pl.noteRecent(personal, source);
+	} else pendingRecent = { source, sourceId };
 	pl.touchPick(personal, source.id);
 	savePersonal();
 	openPlayer();
-	return api.playPlaylist(items, start, sourceId, source.title, shuffle, continuation);
+	return api.playPlaylist(items, start, sourceId, source.title, shuffle, continuation, dynamic);
+}
+
+/**
+ * A playlist or album page's shuffle menu pick. While the queue plays that page, the mode changes
+ * in place and the song carries on (picking the mode it's already in is a no-op, like any radio
+ * choice); otherwise the page starts, shuffled in that mode.
+ */
+export async function shuffleFrom(
+	mode: 'on' | 'dynamic',
+	source: BrowseItem,
+	items: SongItem[],
+	sourceId: string | undefined,
+	continuation?: string
+) {
+	const current = shuffleModeFor(sourceId);
+	if (current === mode) return;
+	if (current !== null) return api.setShuffle(mode);
+	return playFrom(source, items, null, sourceId, true, continuation, mode === 'dynamic');
+}
+
+/** The queue plays this page: started from it, and autoplay hasn't moved on past its end (#646). */
+export function playingFrom(sourceId: string | null | undefined): boolean {
+	const q = playback.queue;
+	const current = q.items[q.currentIndex];
+	return !!sourceId && !!current && !current.autoplay && q.sourceId === sourceId;
+}
+
+/** The shuffle mode the queue plays this page in, or null when it isn't the one playing. */
+export function shuffleModeFor(sourceId: string | null | undefined): 'off' | 'on' | 'dynamic' | null {
+	if (!playingFrom(sourceId)) return null;
+	const q = playback.queue;
+	return q.shuffle ? (q.dynamic ? 'dynamic' : 'on') : 'off';
 }
 
 /**
@@ -1171,12 +1603,13 @@ export async function enqueue(
 export async function startRadio(
 	kind: 'song' | 'artist' | 'album' | 'playlist',
 	id: string,
-	name?: string
+	name?: string,
+	start?: number
 ) {
 	toast(t('toasts.starting_radio'));
 	openPlayer();
 	try {
-		await api.startRadio(kind, id, name);
+		await api.startRadio(kind, id, name, start);
 	} catch (e) {
 		toast.error(String(e));
 	}
@@ -1185,21 +1618,28 @@ export async function startRadio(
 // Transient UI state for write actions.
 export const ui = $state({
 	addSongs: null as SongItem[] | null, // add-to-playlist picker target(s), full items for optimistic appends
-	newPlaylist: null as { songs: SongItem[] } | null, // the create-playlist dialog, and what to add to it
+	newPlaylist: null as { songs: SongItem[]; title?: string } | null, // the create-playlist dialog, what to add to it, a name to start from
 	addPending: false, // one playlist batch at a time, even after the picker closes
 	share: null as BrowseItem | null, // the share modal's target
 	toast: null as Toast | null,
 	settingsOpen: false, // the settings modal
-	settingsFocus: null as 'lyrics' | 'scrobbling' | null, // a section to open settings on, once
+	tempoPitchOpen: false, // playback effects stay open when the current track menu is replaced
+	settingsFocus: null as 'lyrics' | 'limusic' | 'scrobbling' | 'devices' | 'karaoke' | null, // a section to open settings on, once
 	scrobbleTrack: null as SongItem | null, // "Edit scrobble" from a track menu: the track to edit
 	ltOpen: false, // the Listen Together modal
+	ltPendingInvite: null as string | null, // pre-filled invite from a `limusic://listen/...` deep link
 	linkOpen: false, // the "open a pasted link" modal
 	paletteOpen: false, // the Ctrl+K search palette
 	theaterOpen: false, // fullscreen theater view (artwork + lyrics and/or queue)
+	recapOpen: false, // the year's Recap, a full-window story over the app (Recap.svelte)
 	shortcutsOpen: false, // the Ctrl+H (⌘/ on macOS) keyboard-shortcuts list
 	channelPickerOpen: false,
 	channelPickerRequired: false, // true while a multi-channel login is not finalized yet
 	channelIdentities: [] as AccountIdentity[],
+	crossfadeHeld: false, // a lyrics page is holding crossfade off (#694), Settings says so
+	// A window's web process crashed or hung and the page was reloaded (#807): the main window's
+	// notice, until the user closes it.
+	webRecovery: null as WebRecovery | null,
 	// Bumped by `refreshView`. The root layout keys the page on it alongside `auth.epoch`, so a
 	// refresh remounts the current route the same way a sign-in does.
 	epoch: 0,
@@ -1207,6 +1647,19 @@ export const ui = $state({
 	// breakpoint). Here rather than in Sidebar because the now-playing view and the fullscreen
 	// lyrics panel are overlays that offset themselves by the sidebar's width.
 	sidebarCollapsed: browser && localStorage.getItem('sidebar_collapsed') === '1'
+});
+
+// One promise chain, so the hold and release calls reach Rust in the order they were decided.
+let chain: Promise<unknown> = Promise.resolve();
+
+/**
+ * Hold crossfade off while a lyrics page needs a song's last seconds (#694): the lyric editor for
+ * as long as it is open, /review while its song plays. Returns the release. Counted, because one
+ * page's release and the next one's hold can come in either order.
+ */
+export const holdCrossfade = holdCounter((on) => {
+	ui.crossfadeHeld = on;
+	chain = chain.then(() => api.setCrossfadeHold(on)).catch(() => {});
 });
 
 /**
@@ -1244,26 +1697,31 @@ export function toggleSidebar() {
 	localStorage.setItem('sidebar_collapsed', ui.sidebarCollapsed ? '1' : '0');
 }
 
-export type Toast = { msg: string; kind: 'info' | 'success' | 'error' };
+export type Toast = { msg: string; kind: 'info' | 'success' | 'error'; action?: ToastAction };
+export type ToastAction = { label: string; run: () => void };
 
 // A counter, not the toast itself: $state proxies the stored object, so `ui.toast === t` is never
 // true and the toast would never clear. It also means a repeated message can't cut its own retry short.
 let seq = 0;
 
-function show(msg: string, kind: Toast['kind']) {
+function show(msg: string, kind: Toast['kind'], action?: ToastAction) {
 	const id = ++seq;
 	// The one chokepoint every `toast.error(String(e))` and every `playback-error` event goes
 	// through, so a dead connection is worded once here instead of at forty call sites. Anything
 	// that isn't a network failure (including every `t()` string passing through) is untouched.
-	ui.toast = { msg: friendlyNetError(msg, t('errors.unreachable')), kind };
-	setTimeout(() => {
-		if (seq === id) ui.toast = null;
-	}, 2500);
+	ui.toast = { msg: friendlyNetError(msg, t('errors.unreachable')), kind, action };
+	// One with a button stays long enough to reach it.
+	setTimeout(
+		() => {
+			if (seq === id) ui.toast = null;
+		},
+		action ? 8000 : 2500
+	);
 }
 
 /** Sonner-shaped. Bare `toast(msg)` is a neutral notice; .success/.error pick the icon. */
 export const toast = Object.assign((msg: string) => show(msg, 'info'), {
-	info: (msg: string) => show(msg, 'info'),
+	info: (msg: string, action?: ToastAction) => show(msg, 'info', action),
 	success: (msg: string) => show(msg, 'success'),
 	error: (msg: string) => show(msg, 'error')
 });
@@ -1277,21 +1735,29 @@ export function openAddToPlaylist(song: SongItem) {
 }
 
 /** The create-playlist dialog. `songs` go into the new playlist once it exists: the picker's
- *  "New playlist" row hands over whatever it was opened for. */
-export function openNewPlaylist(songs: SongItem[] = []) {
-	ui.newPlaylist = { songs };
+ *  "New playlist" row hands over whatever it was opened for. `title` fills the name box. */
+export function openNewPlaylist(songs: SongItem[] = [], title?: string) {
+	ui.newPlaylist = { songs, title };
 }
 
 async function addToOne(
 	target: BrowseItem,
 	songs: SongItem[],
 	allowDuplicates: boolean
-): Promise<{ added: SongItem[]; dupes: number; failure: string | null; aborted: boolean }> {
+): Promise<{
+	added: SongItem[];
+	dupes: number;
+	failure: string | null;
+	/** The playlist isn't this account's to edit, and `failure` says so. */
+	refused?: boolean;
+	aborted: boolean;
+}> {
 	const local = api.isLocalPlaylist(target.id);
 	const epoch = auth.epoch;
 	let added: SongItem[] = [];
 	let confirmed: SongItem[] = [];
 	let failure: string | null = null;
+	let refused = false;
 	if (local) {
 		const went = await api.addToLocalPlaylist(target.id, songs);
 		if (epoch !== auth.epoch) {
@@ -1309,7 +1775,10 @@ async function addToOne(
 				if (await api.addToPlaylist(target.id, song.video_id, allowDuplicates)) added.push(song);
 				confirmed.push(song);
 			} catch (e) {
-				failure = String(e);
+				refused = e === api.PLAYLIST_NOT_EDITABLE;
+				failure = refused
+					? t('toasts.playlist_not_editable', { playlist: target.title })
+					: String(e);
 				break;
 			}
 		}
@@ -1329,7 +1798,7 @@ async function addToOne(
 		bumpLibraryTrackCount(target.id, added.length);
 		notePlaylistAdd(target.id, added);
 	}
-	return { added, dupes, failure, aborted: false };
+	return { added, dupes, failure, refused, aborted: false };
 }
 
 /**
@@ -1356,7 +1825,9 @@ export async function addSongsToPlaylist(target: BrowseItem, songs: SongItem[]):
 		}
 		const playlist = target.title;
 		const { added, dupes, failure } = res;
-		if (failure !== null) {
+		if (res.refused && failure !== null && !added.length && !dupes) {
+			toast.error(failure);
+		} else if (failure !== null) {
 			toast.error(
 				t('selection.playlist_partial', {
 					added: added.length,
@@ -1486,6 +1957,7 @@ export function notePlaylistAdd(playlistId: string, songs: SongItem[]) {
 		added_by: undefined,
 		added_by_avatars: undefined,
 		autoplay: undefined,
+		suggested: undefined,
 		queued: undefined,
 		queued_end: undefined,
 		queued_from: undefined,
@@ -1495,6 +1967,14 @@ export function notePlaylistAdd(playlistId: string, songs: SongItem[]) {
 }
 
 let started = false;
+let onlineListenerRegistered = false;
+if (typeof window !== 'undefined' && !onlineListenerRegistered) {
+	onlineListenerRegistered = true;
+	// Automatically retry failed karaoke when network connectivity returns
+	window.addEventListener('online', () => {
+		if (playback.karaoke && hasKaraokeError()) void retryKaraoke();
+	});
+}
 
 /**
  * Wire the Tauri event listeners once and seed initial state. Returns a teardown fn.
@@ -1506,10 +1986,18 @@ let started = false;
 export function initApp(mini = false): () => void {
 	if (started) return () => {};
 	started = true;
+	let receivedEffects = false;
 	const subs = [
+		api.onPlaybackParams((p) => {
+			receivedEffects = true;
+			Object.assign(playback, p);
+		}),
 		api.onNowPlaying((n) => {
 			playback.now = n;
+			// Nothing of its own to show after a linked device's playback (devicelink).
+			if (!n) return;
 			playback.rating = n.rating ?? 'indifferent'; // the track's real rating when known
+			syncKaraokeStatus();
 			// Feeds Shortcuts recency. Every track start lands here, gapless advances included, so
 			// it's the one hook that sees them all. Never count plays here: skips and the track
 			// restored at launch land here too. Plays are counted in Rust, past the history
@@ -1530,7 +2018,10 @@ export function initApp(mini = false): () => void {
 			capOverrides(ratings);
 			if (playback.now?.videoId === videoId) playback.rating = rating;
 		}),
-		api.onQueueChanged((q) => (playback.queue = q)),
+		api.onQueueChanged((q) => {
+			playback.queue = q;
+			landRecent(q.sourceId);
+		}),
 		// The items did not change, so keep the array we already hold and patch the rest. Splice
 		// the playing row back in: `start_current` backfills its duration and artists after the
 		// stream resolves, and that repair rides on this event rather than a whole new queue.
@@ -1542,11 +2033,14 @@ export function initApp(mini = false): () => void {
 				items,
 				currentIndex: q.currentIndex,
 				shuffle: q.shuffle,
+				dynamic: q.dynamic,
 				repeat: q.repeat,
 				sourceName: q.sourceName,
 				sourceId: q.sourceId,
-				prevTrack: q.prevTrack
+				prevTrack: q.prevTrack,
+				autoplay: q.autoplay
 			};
+			landRecent(q.sourceId);
 		}),
 		api.onQueueAppended((q) => {
 			const items = [...playback.queue.items, ...q.items];
@@ -1577,9 +2071,136 @@ export function initApp(mini = false): () => void {
 			if (v === 0 && playback.volume > 0) preMute = playback.volume;
 			playback.volume = v;
 		}),
+		api.onKaraoke((enabled) => {
+			playback.karaoke = enabled;
+			if (!enabled) {
+				for (const k in karaokeByTrack) delete karaokeByTrack[k];
+				for (const k in karaokeStreaming) delete karaokeStreaming[k];
+				karaokeQueue.slots = [];
+				syncKaraokeStatus();
+			}
+		}),
+		api.onKaraokeQueue((e) => {
+			karaokeQueue.slots = e.slots;
+		}),
+		api.onKaraokeStreaming((e) => {
+			if (e.on) karaokeStreaming[e.videoId] = true;
+			else delete karaokeStreaming[e.videoId];
+			if (playback.now?.videoId === e.videoId) syncKaraokeStatus();
+		}),
+		api.onKaraokeStatus((e) => {
+			const code: api.KaraokeErrorCode | undefined = e.code === 'incomplete_download' ? 'incomplete_download' : e.code ? 'failed' : undefined;
+			// An error for no track in particular (karaoke itself stopped): fetch the reason.
+			if (e.state === 'error' && !e.videoId) void refreshKaraokeAvailability();
+			if (e.state === 'needs-model') {
+				const m = e.model ?? karaokeSelection.model;
+				if (karaokeModels[m]?.installed) {
+					api.karaokeModelGet().then((sel) => {
+						if (sel) karaokeSelection.model = sel;
+					}).catch(() => {});
+					api.karaokeModelStatus(m).then((st) => {
+						if (st) karaokeModels[m].installed = st.installed;
+					}).catch(() => {});
+				} else {
+					karaokeConsent.model = m;
+					karaokeConsent.enableAfter = true;
+					karaokeConsent.open = true;
+				}
+				if (!e.videoId) {
+					karaokeStatus.state = e.state;
+					karaokeStatus.progress = e.progress;
+					karaokeStatus.code = code;
+					return;
+				}
+			}
+			if (e.videoId) {
+				if (!karaokeByTrack[e.videoId]) {
+					const keys = Object.keys(karaokeByTrack);
+					if (keys.length >= 10) {
+						delete karaokeByTrack[keys[0]];
+						delete karaokeEtaStart[keys[0]];
+					}
+				}
+				karaokeByTrack[e.videoId] = {
+					state: e.state,
+					progress: e.progress,
+					code,
+					etaSecs: e.state === 'preparing' ? karaokeEta(e.videoId, e.progress) : undefined
+				};
+				if (e.state !== 'preparing') delete karaokeEtaStart[e.videoId];
+				if (playback.now?.videoId === e.videoId) {
+					syncKaraokeStatus();
+				}
+			}
+		}),
+		api.onKaraokeModel((e) => {
+			const m = e.model ?? karaokeConsent.model ?? karaokeSelection.model;
+			const st = karaokeModels[m];
+			if (!st) return;
+			if (e.state === 'downloading') {
+				st.downloading = true;
+				st.downloaded = e.downloaded;
+				st.total = e.total;
+				st.error = undefined;
+			} else if (e.state === 'ready') {
+				st.installed = true;
+				st.downloading = false;
+				st.error = undefined;
+				const enable = karaokeConsent.enableAfter;
+				karaokeConsent.open = false;
+				void (async () => {
+					try {
+						await api.karaokeModelSet(m);
+						karaokeSelection.model = m;
+						const status = await api.karaokeEngineStatus();
+						applyKaraokeStatus(status);
+						if (enable) {
+							playback.karaoke = true;
+							await api.setKaraoke(true);
+						}
+					} catch (err) {
+						if (enable) {
+							playback.karaoke = false;
+						}
+						toast.error(String(err));
+					}
+					karaokeConsent.enableAfter = false;
+				})();
+			} else if (e.state === 'error') {
+				st.downloading = false;
+				st.error = e.code;
+			} else if (e.state === 'cancelled') {
+				st.downloading = false;
+				st.error = undefined;
+				karaokeConsent.open = false;
+				karaokeConsent.enableAfter = false;
+				st.installed = false;
+				st.downloaded = 0;
+				st.downloading = false;
+				st.error = undefined;
+			}
+		}),
 		api.onPlaybackError((msg) => toast.error(msg)),
 		api.onPlaybackNotice((msg) => toast(msg)), // auto-skipped an unplayable track
 		api.onCoverError((msg) => toast.error(msg)), // playlist artwork YouTube wouldn't take
+		api.onPlaylistToggled((e) => {
+			if (e.added) {
+				noteSavedIn(e.playlistId, [e.song.video_id]);
+				if (!mini && e.playlistId !== api.LIKED_MUSIC_ID) {
+					bumpLibraryTrackCount(e.playlistId, 1);
+					notePlaylistAdd(e.playlistId, [e.song]);
+				}
+			} else {
+				noteUnsavedFrom(e.playlistId, e.song.video_id);
+				if (!mini && e.playlistId !== api.LIKED_MUSIC_ID) {
+					bumpLibraryTrackCount(e.playlistId, -1);
+					if (e.setVideoId) notePlaylistRemove(e.playlistId, e.setVideoId);
+				}
+			}
+			if (e.playlistId === api.LIKED_MUSIC_ID) {
+				invalidateCached(LIBRARY_SONGS_KEY);
+			}
+		}),
 		api.onLocalChanged(forgetLocal), // a local file turned out to be gone — drop it everywhere
 		api.onAuthChanged((a) => {
 			auth.account = a;
@@ -1603,24 +2224,30 @@ export function initApp(mini = false): () => void {
 		api.onLoginError((msg) => toast.error(msg)),
 		api.onLoginDone(() => toast.success(t('toasts.signed_in'))),
 		// Listen Together (context/19): mirror the Rust session state; surface notices as toasts.
-		api.onLtState((s) => {
-			// A room is a shared clock, so tempo is off while one is on (the stepper hides itself).
-			// Dropping back to 1x here too, or a speed set before joining strands you off the beat
-			// with no visible control to undo it.
-			if (s.role !== 'none' && playback.speed !== 1) setTempoPitch(1, playback.semitones);
-			applyLtState(s);
-		}),
-		api.onLtNotice((msg) => toast(msg))
+		// Rust restores the shared clock before applying room playback, even with no UI open.
+		api.onLtState(applyLtState),
+		api.onLtNotice((msg) => toast(msg)),
+		api.onLtJoined((user) => toast(t('dialogs.listen_together.user_joined', { user }))),
+		api.onLinkState(applyLinkState)
 	];
 	const teardown = () => subs.forEach((u) => u.then((f) => f()));
 	api.getQueue()
 		.then((q) => (playback.queue = q))
 		.catch(() => {});
+	api.karaokeModelGet()
+		.then((sel) => {
+			if (sel) karaokeSelection.model = sel;
+		})
+		.catch(() => {});
+	void refreshKaraokeModels();
 	// The events above are fire-and-forget, and this window missed every one that already fired:
 	// on a cold start the backend restores the queue before the UI subscribes, and the mini player
 	// is created mid-song. Ask for the current state once rather than guessing at it.
 	api.getPlayback()
 		.then((s) => {
+			if (!receivedEffects) {
+				Object.assign(playback, { speed: s.speed, semitones: s.semitones, reverb: s.reverb });
+			}
 			playback.volume = s.volume; // before the guard below: the slider is stale either way
 			if (playback.now) return; // a real now-playing event beat us to it
 			playback.now = s.now;
@@ -1632,6 +2259,18 @@ export function initApp(mini = false): () => void {
 		})
 		.catch(() => {});
 	if (mini) return teardown;
+	// A reload after a dead or hung web process leaves a notice in Rust (#807): this page may be
+	// that reload, and a later one of the mini player's arrives as an event. Main only, so the
+	// mini player's own reload does not take a notice it never shows.
+	const takeRecovery = () =>
+		api
+			.takeWebRecovery()
+			.then((r) => {
+				if (r) ui.webRecovery = r;
+			})
+			.catch(() => {});
+	subs.push(api.onWebRecovered(takeRecovery));
+	takeRecovery();
 	api.getSettings()
 		.then((s) => {
 			prefs.musicVideos = s.music_videos === 'true';
@@ -1675,5 +2314,6 @@ export function initApp(mini = false): () => void {
 	loadBlocked();
 	// Seed the Listen Together state (server URL, any active room after a UI reload).
 	api.ltGetState().then(applyLtState).catch(() => {});
+	api.linkState().then(applyLinkState).catch(() => {});
 	return teardown;
 }

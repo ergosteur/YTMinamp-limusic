@@ -41,7 +41,6 @@ import {
 	songLibraryToken,
 	toggleSongLibrary
 } from '$lib/player.svelte';
-import { ask } from '@tauri-apps/plugin-dialog';
 import {
 	lyricsOnRight,
 	nextTrack,
@@ -89,6 +88,7 @@ import {
 	toggleShuffle,
 	zoomLyrics,
 	setVizLevels,
+	setVizRefresh,
 	showUpdateDialog,
 	ABOUT_SIZE,
 	toggleStopAfterCurrent,
@@ -113,6 +113,7 @@ import { loadPrefs, pref, savePref } from './prefs.js';
 import { uiState } from './uiState.js';
 import { openPlaylistFile } from './radio.js';
 import { PATTERN_NAMES } from './testPattern.js';
+import { installSkin } from './installSkin.js';
 import {
 	clearUpcoming,
 	addablePlaylists,
@@ -507,6 +508,16 @@ export function showVisMenu(at) {
 								...PATTERN_NAMES.map((name, i) => check(name, uiState.testPattern === i, '', () => (uiState.testPattern = i)))
 							]
 						}
+					]
+				},
+				{
+					// Winamp's, at what the levels arrive at here rather than its ~70 fps.
+					text: 'Refresh rate',
+					items: [
+						check('Full (~60 fps)', uiState.vizRefresh === 1, '', () => setVizRefresh(1)),
+						check('Half (~30 fps)', uiState.vizRefresh === 2, '', () => setVizRefresh(2)),
+						check('Quarter (~15 fps)', uiState.vizRefresh === 4, '', () => setVizRefresh(4)),
+						check('Eighth (~8 fps)', uiState.vizRefresh === 8, '', () => setVizRefresh(8))
 					]
 				}
 			]
@@ -1040,6 +1051,10 @@ export function showMainMenu(switchSkin, at) {
 		]);
 		// Limusic's own "Close to system tray" (unset is on): what ✕ and Alt+F4 do here too.
 		const closeToTray = settings.close_to_tray !== 'false';
+		// Limusic's crossfade (Settings > Playback; unset is off) and its length, clamped as it is.
+		const crossfade = settings.crossfade === 'true';
+		const fadeSecs = Number(settings.crossfade_secs ?? '5');
+		const crossfadeSecs = Number.isFinite(fadeSecs) ? Math.min(10, Math.max(1, fadeSecs)) : 5;
 		const repeat = playback.queue.repeat ?? 'off';
 		const art = uiState.art;
 		/** @type {[import('./uiState.js').ArtDock, string][]} */
@@ -1135,6 +1150,19 @@ export function showMainMenu(switchSkin, at) {
 								checked: repeat === mode,
 								action: () => setRepeatMode(mode).catch(log('repeat'))
 							}))
+						},
+						// Limusic's settings themselves, so its Settings and these agree; its slider's
+						// range and steps.
+						check('Crossfade', crossfade, '', () =>
+							api.setSetting('crossfade', crossfade ? 'false' : 'true').catch(log('crossfade'))
+						),
+						{
+							text: 'Crossfade length',
+							items: Array.from({ length: 10 }, (_, i) => i + 1).map((secs) => ({
+								text: `${secs} second${secs === 1 ? '' : 's'}`,
+								checked: crossfadeSecs === secs,
+								action: () => api.setSetting('crossfade_secs', String(secs)).catch(log('crossfade length'))
+							}))
 						}
 					]
 				},
@@ -1164,18 +1192,8 @@ export function showMainMenu(switchSkin, at) {
 									filters: [{ name: 'Winamp skins', extensions: ['wsz', 'zip'] }]
 								});
 								if (typeof picked !== 'string') return;
-								// Same file name as one already in the folder (and not that very file): ask.
-								const fileName = (/** @type {string} */ p) => p.split(/[\\/]/).pop()?.toLowerCase();
-								// Only the top of the folder: that's where it's copied to.
-								const same = list.skins.find((s) => !s.folder && fileName(s.path) === fileName(picked) && s.path !== picked);
-								const replace =
-									!!same &&
-									(await ask(`A skin named \u201c${same.name}\u201d is already in the skins folder. Replace it?`, {
-										title: 'Load Winamp skin',
-										kind: 'warning'
-									}));
-								if (same && !replace) return;
-								api.importWszSkin(picked, replace).then(switchSkin, log('import skin'));
+								const path = await installSkin(picked);
+								if (path) switchSkin(path);
 							}
 						},
 						{ text: 'Open skins folder', action: () => api.openSkinsDir().catch(log('open skins folder')) }

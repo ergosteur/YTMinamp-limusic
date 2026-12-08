@@ -25,7 +25,11 @@ export async function openPlaylistFile() {
 		title: 'Open playlist',
 		filters: [{ name: 'Playlists (*.m3u, *.m3u8, *.pls)', extensions: ['m3u', 'm3u8', 'pls'] }]
 	});
-	if (typeof path !== 'string') return;
+	if (typeof path === 'string') await playPlaylistFile(path);
+}
+
+/** Play a playlist file's stations in place of the queue. @param {string} path */
+export async function playPlaylistFile(path) {
 	/** @type {api.SongItem[]} */
 	const stations = await invoke('radio_open_file', { path });
 	const name = path.split(/[\\/]/).pop()?.replace(/\.(m3u8?|pls)$/i, '') || 'Playlist';

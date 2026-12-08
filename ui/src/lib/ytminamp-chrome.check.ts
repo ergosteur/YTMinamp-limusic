@@ -118,7 +118,7 @@ const find = (lines: string[], pattern: RegExp, what: string) => {
 }
 
 // Sidebar.svelte: `aside > div:first-child` starts with the wordmark <span> and has a <div> whose
-// last button is the theme switch; `aside > nav > button` is Settings alone (the pages are <a>).
+// second-to-last button is the theme switch (the last is Discord); `aside > nav > button` is Settings alone (the pages are <a>).
 {
 	const lines = source('Sidebar.svelte');
 	const aside = find(lines, /^<aside\b/, 'Sidebar <aside>');
@@ -128,10 +128,13 @@ const find = (lines: string[], pattern: RegExp, what: string) => {
 	ok(/^<span\b.*>Limusic</.test(row[0]?.line ?? ''), `the sidebar's first row starts with ${row[0]?.line}, not the wordmark`);
 	const switches = row.find((c) => c.line.startsWith('<div'));
 	ok(!!switches, "the sidebar's first row has no <div> of buttons");
-	const last = children(lines, switches!.at).at(-1)!;
+	const buttons = children(lines, switches!.at);
+	const theme = buttons.at(-2);
 	ok(
-		/^<Button\b/.test(last.line) && label(lines, last.at) === 'a11y.toggle_theme',
-		"the theme switch is no longer the last button in the sidebar's first row"
+		buttons.every((c) => /^<Button\b/.test(c.line)) &&
+			!!theme &&
+			label(lines, theme.at) === 'a11y.toggle_theme',
+		"the theme switch is no longer the second-to-last button in the sidebar's first row"
 	);
 	const nav = top.find((c) => c.line.startsWith('<nav'));
 	ok(!!nav, 'the sidebar has no <nav>');

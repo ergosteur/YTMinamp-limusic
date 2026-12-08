@@ -77,17 +77,26 @@ pub struct CachedStream {
     /// without it a replay inside the cache window can't tell the player view whether the track
     /// has a music video. `None` on rows written before the column existed.
     pub is_video: Option<bool>,
+    /// The same verdict read as "a podcast episode" (#500), so a replay keeps the podcast controls.
+    /// `None` on rows written before the column, and the queue row's own flag stands.
+    pub is_episode: Option<bool>,
     /// The watch-history ping (`videostatsPlaybackUrl` + the client that was issued it), cached for
     /// the same reason again: a hit skips `/player`, and without it every replay inside the cache
     /// window went unregistered. That included plenty of *first* listens, because the gapless
     /// lookahead caches the next track and a non-gapless advance then re-resolves it. Issue #83.
     pub ping_url: Option<String>,
     pub ping_client: Option<String>,
+    /// The watch-time URL from the same tracking block (#764). All three go together: a ping is
+    /// good for one play, so [`Db::forget_stream_ping`] clears them once it has been sent.
+    pub watchtime_url: Option<String>,
     /// The client whose URL this is ("WEB_REMIX", "VISIONOS", ...), so a replay can rebuild the
     /// headers the URL was validated under (the User-Agent is per client; the wrong one is a 403)
     /// and a failure toast can name it. `ping_client` is not a substitute: the orchestrator prefers
     /// the *main* client's tracking block even when a fallback won the stream.
     pub client: Option<String>,
+    /// `videoDetails.author`, cached for the same reason as the verdicts: it repairs a queue row
+    /// that arrived with no artist, and a replay inside the cache window left it blank (#779).
+    pub artists: Option<String>,
 }
 
 impl Db {
@@ -148,6 +157,15 @@ impl Db {
                 Self::open(path).map(|db| (db, Some(aside)))
             }
         }
+    }
+
+    /// ytminamp: the settings of an app that may be running, to read only (`cli_search.rs`). No
+    /// table is created or migrated, and the first read happens here, so a database that can't be
+    /// read is an error rather than every setting looking unset.
+    pub fn open_read_only(path: &std::path::Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.query_row("SELECT count(*) FROM settings", [], |r| r.get::<_, i64>(0))?;
+        Ok(Db(Mutex::new(conn)))
     }
 
     pub fn open(path: &std::path::Path) -> rusqlite::Result<Self> {
@@ -272,6 +290,9 @@ impl Db {
         // Same for the AlbumArtist tag, which older scans read but never stored. The SCAN_VERSION
         // bump in local.rs is what refills it; this only makes the column exist.
         let _ = conn.execute("ALTER TABLE local_tracks ADD COLUMN album_artist TEXT", []);
+        // Older rows get pos = id so their relative order remains unchanged after adding position ordering.
+        let _ = conn.execute("ALTER TABLE local_playlist_tracks ADD COLUMN pos INTEGER", []);
+        let _ = conn.execute("UPDATE local_playlist_tracks SET pos = id WHERE pos IS NULL", []);
         // And the disc number (issue #315), refilled the same way.
         let _ = conn
             .execute("ALTER TABLE local_tracks ADD COLUMN disc_no INTEGER NOT NULL DEFAULT 0", []);
@@ -291,6 +312,12 @@ impl Db {
         if conn.execute("ALTER TABLE stream_url_cache ADD COLUMN client TEXT", []).is_ok() {
             let _ = conn.execute("DELETE FROM stream_url_cache", []);
         }
+        // Podcast episode (#500). No wipe: a NULL defers to the queue row, which episode pages flag.
+        let _ = conn.execute("ALTER TABLE stream_url_cache ADD COLUMN is_episode INTEGER", []);
+        // Watch-time URL (#764). No wipe: a NULL means that one play reports no watch time.
+        let _ = conn.execute("ALTER TABLE stream_url_cache ADD COLUMN watchtime_url TEXT", []);
+        // The track's artist (#779). No wipe: a NULL leaves the queue row's artist as it was.
+        let _ = conn.execute("ALTER TABLE stream_url_cache ADD COLUMN artists TEXT", []);
         // Sweep dead stream URLs here as well as on write. `put_stream` only runs on a cache miss,
         // so a session spent replaying cached tracks never triggers one, and the backlog that
         // built up before anything pruned at all (1803 rows, 1772 of them expired, on a real
@@ -321,6 +348,28 @@ impl Db {
             let _ = conn.execute("DELETE FROM lyrics_cache", []);
             let _ = conn.execute_batch("PRAGMA user_version = 2");
         }
+        // Apple's background vocals were read as lead words, timed out of order. Drop the cached
+        // lyrics of the sources that send them so they are read again; a hand-picked one stays.
+        if version < 3 {
+            let _ = conn.execute(
+                "DELETE FROM lyrics_cache WHERE json_extract(lyrics, '$.source')
+                    IN ('Boidu', 'LyricsPlus', 'Unison') AND json_extract(lyrics, '$.pinned') IS NOT 1",
+                [],
+            );
+            let _ = conn.execute_batch("PRAGMA user_version = 3");
+        }
+        // A mirrored lyric was cached as "Limusic (Boidu)". The footer says Limusic alone now and
+        // the provider moved to `via`; rewritten rather than dropped, so a pin stays.
+        if version < 4 {
+            let _ = conn.execute(
+                "UPDATE lyrics_cache SET lyrics = json_set(lyrics, '$.source', 'Limusic', '$.via',
+                    substr(json_extract(lyrics, '$.source'), 10,
+                        length(json_extract(lyrics, '$.source')) - 10))
+                 WHERE json_extract(lyrics, '$.source') LIKE 'Limusic (%)'",
+                [],
+            );
+            let _ = conn.execute_batch("PRAGMA user_version = 4");
+        }
         // #396: On Repeat's `plays` (a trailing month, a full `SongItem` per row) becomes
         // `listens` + `listen_songs`, kept for good. Its rows carry over so the stats page opens on
         // up to a month of history instead of nothing. Checked on every open rather than once per
@@ -329,6 +378,19 @@ impl Db {
         // the history too. One transaction, so a crash halfway retries next launch.
         if let Err(e) = migrate_plays(&mut conn) {
             tracing::warn!(error = %e, "moving plays into listens failed, will retry");
+        }
+        // The lyric editor played through the counted player, so every loop over a line while
+        // syncing added to the song's time and the Recap filled up with the songs being synced.
+        // One play can't be heard for longer than the song, so cap the rows already written.
+        if version < 5 {
+            // Marked done only once it worked: it runs in one transaction, so a failure leaves
+            // nothing half-capped and the next launch tries again.
+            match cap_listen_secs(&conn) {
+                Ok(()) => {
+                    let _ = conn.execute_batch("PRAGMA user_version = 5");
+                }
+                Err(e) => tracing::warn!(error = %e, "capping listen times failed, will retry"),
+            }
         }
         // One-time migration of the pre-multi-account single session into `accounts`. The legacy
         // settings rows stay in place as projections of the active account (see `StoredAccount`).
@@ -440,6 +502,19 @@ impl Db {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [key, value],
         );
+    }
+
+    /// Every setting whose key starts with `prefix`, as `(key, value)`.
+    pub fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+        let conn = self.0.lock().unwrap();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     pub fn delete_setting(&self, key: &str) {
@@ -681,7 +756,7 @@ impl Db {
     pub fn get_stream(&self, video_id: &str, now: i64) -> Option<CachedStream> {
         let conn = self.0.lock().unwrap();
         conn.query_row(
-            "SELECT url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client FROM stream_url_cache WHERE video_id = ?1 AND expires_at > ?2",
+            "SELECT url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client, is_episode, watchtime_url, artists FROM stream_url_cache WHERE video_id = ?1 AND expires_at > ?2",
             rusqlite::params![video_id, now],
             |r| {
                 Ok(CachedStream {
@@ -693,10 +768,22 @@ impl Db {
                     ping_url: r.get(5)?,
                     ping_client: r.get(6)?,
                     client: r.get(7)?,
+                    is_episode: r.get(8)?,
+                    watchtime_url: r.get(9)?,
+                    artists: r.get(10)?,
                 })
             },
         )
         .ok()
+    }
+
+    /// The cached tracking block has been used: the next play of this URL fetches its own (#764).
+    pub fn forget_stream_ping(&self, video_id: &str) {
+        let conn = self.0.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE stream_url_cache SET ping_url = NULL, ping_client = NULL, watchtime_url = NULL WHERE video_id = ?1",
+            [video_id],
+        );
     }
 
     /// Drop a cached URL (e.g. it 403'd on the real GET). context/06 §2.
@@ -714,8 +801,8 @@ impl Db {
     pub fn put_stream(&self, video_id: &str, row: &CachedStream, now: i64) {
         let conn = self.0.lock().unwrap();
         let _ = conn.execute(
-            "INSERT INTO stream_url_cache(video_id, url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(video_id) DO UPDATE SET url = excluded.url, itag = excluded.itag, expires_at = excluded.expires_at, loudness_db = excluded.loudness_db, is_video = excluded.is_video, ping_url = excluded.ping_url, ping_client = excluded.ping_client, client = excluded.client",
+            "INSERT INTO stream_url_cache(video_id, url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client, is_episode, watchtime_url, artists) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(video_id) DO UPDATE SET url = excluded.url, itag = excluded.itag, expires_at = excluded.expires_at, loudness_db = excluded.loudness_db, is_video = excluded.is_video, ping_url = excluded.ping_url, ping_client = excluded.ping_client, client = excluded.client, is_episode = excluded.is_episode, watchtime_url = excluded.watchtime_url, artists = excluded.artists",
             rusqlite::params![
                 video_id,
                 row.url,
@@ -725,7 +812,10 @@ impl Db {
                 row.is_video,
                 row.ping_url,
                 row.ping_client,
-                row.client
+                row.client,
+                row.is_episode,
+                row.watchtime_url,
+                row.artists
             ],
         );
         let _ = conn.execute("DELETE FROM stream_url_cache WHERE expires_at <= ?1", [now]);
@@ -800,6 +890,17 @@ impl Db {
     /// Cached lyrics JSON for a track. `Some(None)` = a cached "no lyrics" verdict (NULL row),
     /// still valid; misses expire after `miss_ttl` secs while hits live forever.
     pub fn get_lyrics(&self, video_id: &str, now: i64, miss_ttl: i64) -> Option<Option<String>> {
+        self.get_lyrics_row(video_id, now, miss_ttl).map(|(lyrics, _)| lyrics)
+    }
+
+    /// `get_lyrics` with the row's stamp: when it was written, or last checked against its source
+    /// (`touch_lyrics`).
+    pub fn get_lyrics_row(
+        &self,
+        video_id: &str,
+        now: i64,
+        miss_ttl: i64,
+    ) -> Option<(Option<String>, i64)> {
         let conn = self.0.lock().unwrap();
         let (lyrics, fetched_at): (Option<String>, i64) = conn
             .query_row(
@@ -811,7 +912,16 @@ impl Db {
         if lyrics.is_none() && now - fetched_at > miss_ttl {
             return None; // stale negative result → refetch
         }
-        Some(lyrics)
+        Some((lyrics, fetched_at))
+    }
+
+    /// Restamp a cached lyric without rewriting it. A "no lyrics" verdict keeps its own clock.
+    pub fn touch_lyrics(&self, video_id: &str, at: i64) {
+        let conn = self.0.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE lyrics_cache SET fetched_at = ?2 WHERE video_id = ?1 AND lyrics IS NOT NULL",
+            rusqlite::params![video_id, at],
+        );
     }
 
     /// `lyrics = None` records a "no lyrics found" verdict.
@@ -901,6 +1011,17 @@ impl Db {
         out
     }
 
+    /// When each song heard since `since` was last heard. Radio pages put these behind the songs
+    /// you haven't heard (`AppState::freshen_radio`).
+    pub fn last_played(&self, since: i64) -> Vec<(String, i64)> {
+        all(
+            &self.0.lock().unwrap(),
+            "SELECT video_id, MAX(played_at) FROM listens WHERE played_at >= ?1 GROUP BY video_id",
+            [since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
     /// Everything the stats page draws for `[since, now)`, in one lock. Grouping by the local
     /// calendar (`'localtime'`) is SQLite's, which reads the same zone the webview does.
     pub fn listening(&self, since: i64, now: i64) -> Listening {
@@ -911,6 +1032,17 @@ impl Db {
         Listening {
             since,
             songs: songs(&conn, since, now),
+            // The window's earliest plays, for the Recap's first song. A few, not one: the first may
+            // be a stream or a podcast, which `stats.rs` passes over.
+            // shortcut: 200 non-songs in a row leave no first song; filter in SQL if that happens.
+            first: all(
+                &conn,
+                "SELECT s.song_json, l.played_at FROM listens l
+                 JOIN listen_songs s ON s.video_id = l.video_id
+                 WHERE l.played_at >= ?1 AND l.played_at < ?2 ORDER BY l.played_at LIMIT 200",
+                [since, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ),
             days: all(
                 &conn,
                 "SELECT date(played_at, 'unixepoch', 'localtime') AS d, SUM(secs)
@@ -954,10 +1086,74 @@ impl Db {
         }
     }
 
+    /// Every song heard off the album `album_id`, as the `SongItem` JSON it was last played as. All
+    /// that is left of an album YouTube took down is what we kept of it (#797).
+    pub fn album_listens(&self, album_id: &str) -> Vec<String> {
+        all(
+            &self.0.lock().unwrap(),
+            "SELECT song_json FROM listen_songs WHERE json_extract(song_json, '$.album_id') = ?1",
+            [album_id],
+            |r| r.get(0),
+        )
+    }
+
+    /// Move every play of one song onto another, as `(from, to, to_json)` (#797): a re-released
+    /// album has new videoIds, and the old ones still play. `to_json` is only kept when `to` has
+    /// never been played here, because a play of it holds newer metadata than that. One
+    /// transaction, so the history is never left half moved.
+    pub fn move_listens(&self, moves: &[(String, String, String)]) {
+        let mut conn = self.0.lock().unwrap();
+        let Ok(tx) = conn.transaction() else { return };
+        let moved = moves.iter().try_for_each(|(from, to, json)| {
+            tx.execute("UPDATE listens SET video_id = ?2 WHERE video_id = ?1", [from, to])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO listen_songs(video_id, song_json) VALUES(?1, ?2)",
+                [to, json],
+            )?;
+            tx.execute("DELETE FROM listen_songs WHERE video_id = ?1", [from]).map(drop)
+        });
+        // A failure drops `tx`, which rolls the whole move back.
+        if moved.is_ok() {
+            let _ = tx.commit();
+        }
+    }
+
     /// Per song played in `[since, now)`: what [`Listening::songs`] holds, without the rest of the
     /// stats page. Home's Familiar Artists (#497).
     pub fn listened_songs(&self, since: i64, now: i64) -> Vec<(String, i64, i64, i64)> {
         songs(&self.0.lock().unwrap(), since, now)
+    }
+
+    /// The Recap's soundtrack for a part of the day: per song heard in `[since, now)` at a local
+    /// hour from `from` up to `to` (round past midnight when `from > to`), `(song_json, plays,
+    /// secs)`, most played first.
+    pub fn hour_songs(&self, since: i64, now: i64, from: i64, to: i64) -> Vec<(String, i64, i64)> {
+        all(
+            &self.0.lock().unwrap(),
+            // An hour is in the part when it is fewer hours past `from` than `to` is.
+            // shortcut: 100 rows, then `stats::hour_songs` keeps the songs among them; a part of
+            // the day made of 100 streams first would come back empty.
+            "SELECT s.song_json, COUNT(*) AS n, SUM(l.secs) AS t FROM listens l
+             JOIN listen_songs s ON s.video_id = l.video_id
+             WHERE l.played_at >= ?1 AND l.played_at < ?2
+               AND (CAST(strftime('%H', l.played_at, 'unixepoch', 'localtime') AS INTEGER) + 24 - ?3)
+                   % 24 < (?4 + 24 - ?3) % 24
+             GROUP BY l.video_id ORDER BY n DESC, t DESC LIMIT 100",
+            [since, now, from, to],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+    }
+
+    /// The Recap's song of the year, day by day: plays of `video_id` per local day (`2026-10-17`)
+    /// in `[since, now)`, oldest first, days without one left out.
+    pub fn song_days(&self, video_id: &str, since: i64, now: i64) -> Vec<(String, i64)> {
+        all(
+            &self.0.lock().unwrap(),
+            "SELECT date(played_at, 'unixepoch', 'localtime') AS d, COUNT(*) FROM listens
+             WHERE video_id = ?1 AND played_at >= ?2 AND played_at < ?3 GROUP BY d ORDER BY d",
+            rusqlite::params![video_id, since, now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     // --- playlist membership index (which of your playlists hold a track) ----------------------
@@ -995,6 +1191,16 @@ impl Db {
             "DELETE FROM playlist_track WHERE playlist_id = ?1 AND video_id = ?2",
             [playlist_id, video_id],
         );
+    }
+
+    pub fn has_playlist_track(&self, playlist_id: &str, video_id: &str) -> bool {
+        let conn = self.0.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM playlist_track WHERE playlist_id = ?1 AND video_id = ?2",
+            [playlist_id, video_id],
+            |_| Ok(()),
+        )
+        .is_ok()
     }
 
     pub fn forget_playlist(&self, playlist_id: &str) {
@@ -1079,7 +1285,7 @@ impl Db {
             "SELECT p.id, p.title, p.description,
                     (SELECT COUNT(*) FROM local_playlist_tracks t WHERE t.playlist_id = p.id),
                     (SELECT song_json FROM local_playlist_tracks t WHERE t.playlist_id = p.id
-                     ORDER BY t.id LIMIT 1)
+                     ORDER BY t.pos, t.id LIMIT 1)
              FROM local_playlists p {}
              ORDER BY p.updated_at DESC, p.id DESC",
             if id.is_some() { "WHERE p.id = ?1" } else { "" }
@@ -1112,13 +1318,24 @@ impl Db {
         let mut out = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id, song_json, added_at FROM local_playlist_tracks WHERE playlist_id = ?1 \
-             ORDER BY id",
+             ORDER BY pos, id",
         ) {
             if let Ok(rows) = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
                 out.extend(rows.flatten());
             }
         }
         out
+    }
+
+    /// Row id of `video_id` in a local playlist, if present.
+    pub fn local_playlist_row_for_video(&self, id: i64, video_id: &str) -> Option<i64> {
+        let conn = self.0.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM local_playlist_tracks WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![id, video_id],
+            |r| r.get(0),
+        )
+        .ok()
     }
 
     /// Append `(video_id, song_json)` rows, answering per row whether it went in: `false` is a
@@ -1143,7 +1360,8 @@ impl Db {
         for (video_id, json) in songs {
             let n = tx.execute(
                 "INSERT OR IGNORE INTO local_playlist_tracks(playlist_id, video_id, song_json, \
-                 added_at) VALUES(?1, ?2, ?3, ?4)",
+                 added_at, pos) VALUES(?1, ?2, ?3, ?4, \
+                 (SELECT COALESCE(MAX(pos), 0) + 1 FROM local_playlist_tracks WHERE playlist_id = ?1))",
                 rusqlite::params![id, video_id, json, now],
             )?;
             added.push(n > 0);
@@ -1153,6 +1371,74 @@ impl Db {
         }
         tx.commit()?;
         Ok(added)
+    }
+
+    /// Reorder a track within the playlist by moving `row` before `before` (or at the end if `None`),
+    /// rewriting all positions sequentially and updating the playlist's `updated_at` timestamp.
+    pub fn move_local_playlist_track(
+        &self,
+        id: i64,
+        row: i64,
+        before: Option<i64>,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM local_playlist_tracks WHERE playlist_id = ?1 ORDER BY pos, id",
+            )?;
+            let rows = stmt.query_map([id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+
+        let idx = match ids.iter().position(|&x| x == row) {
+            Some(i) => i,
+            None => return Err(rusqlite::Error::QueryReturnedNoRows),
+        };
+        ids.remove(idx);
+
+        match before {
+            Some(b) => {
+                let target_idx = match ids.iter().position(|&x| x == b) {
+                    Some(i) => i,
+                    None => return Err(rusqlite::Error::QueryReturnedNoRows),
+                };
+                ids.insert(target_idx, row);
+            }
+            None => {
+                ids.push(row);
+            }
+        }
+
+        for (pos, track_id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE local_playlist_tracks SET pos = ?1 WHERE id = ?2",
+                rusqlite::params![pos as i64, track_id],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE local_playlists SET updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![now, id],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Put the playlist's rows in this order (row ids). Scoped to the playlist like the removal.
+    pub fn order_local_playlist(&self, id: i64, rows: &[i64], now: i64) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (pos, row) in rows.iter().enumerate() {
+            tx.execute(
+                "UPDATE local_playlist_tracks SET pos = ?1 WHERE playlist_id = ?2 AND id = ?3",
+                [pos as i64, id, *row],
+            )?;
+        }
+        tx.execute("UPDATE local_playlists SET updated_at = ?1 WHERE id = ?2", [now, id])?;
+        tx.commit()
     }
 
     /// Drop rows by their row id. Scoped to the playlist, so a stale id from another list can
@@ -1346,6 +1632,40 @@ fn all<T>(
     out
 }
 
+/// Cut each `listens` row down to its song's length. A song with no known length is left alone.
+fn cap_listen_secs(conn: &Connection) -> rusqlite::Result<()> {
+    let songs: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT video_id, song_json FROM listen_songs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    // One UPDATE against a temp table of lengths: `listens` has no index on video_id, so an
+    // UPDATE per song scanned the whole table each time (46 s for 10k songs over 100k listens).
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE listen_caps (video_id TEXT PRIMARY KEY, len INTEGER NOT NULL)",
+    )?;
+    {
+        let mut insert = tx.prepare("INSERT OR REPLACE INTO listen_caps VALUES (?1, ?2)")?;
+        for (video_id, json) in songs {
+            let duration = serde_json::from_str::<serde_json::Value>(&json)
+                .ok()
+                .and_then(|v| v.get("duration")?.as_str().map(str::to_owned));
+            let len = crate::state::parse_duration_ms(duration.as_deref()) / 1000;
+            if len > 0 {
+                insert.execute(rusqlite::params![video_id, len])?;
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE listens SET secs = (SELECT len FROM listen_caps c WHERE c.video_id = listens.video_id)
+         WHERE secs > (SELECT len FROM listen_caps c WHERE c.video_id = listens.video_id)",
+        [],
+    )?;
+    tx.execute_batch("DROP TABLE temp.listen_caps")?;
+    tx.commit()
+}
+
 /// #396: fold On Repeat's old `plays` table into `listens` + `listen_songs` and drop it. Nothing to
 /// do once it's gone, which is every launch but the first (see the call in `open`).
 fn migrate_plays(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -1391,6 +1711,8 @@ pub struct Listening {
     pub since: i64,
     /// Per song played in the window: `(song_json, plays, secs, first play ever)`.
     pub songs: Vec<(String, i64, i64, i64)>,
+    /// The window's earliest plays, oldest first: `(song_json, played_at)`.
+    pub first: Vec<(String, i64)>,
     /// Seconds per local day (`2026-10-17`), oldest first, days with nothing left out.
     pub days: Vec<(String, i64)>,
     /// `(weekday, hour, secs)`, local, weekday 0 = Sunday. Hours with nothing left out.
@@ -1489,6 +1811,44 @@ mod tests {
             d.play_counts(1_500) == vec![("c".into(), 1)],
             "`since` cuts the same way it does for top_plays"
         );
+
+        let mut last = d.last_played(900);
+        last.sort();
+        assert_eq!(last, vec![("a".into(), 1_100), ("b".into(), 1_060), ("c".into(), 2_000)]);
+    }
+
+    /// #797: a re-released album's plays move to the new ids, whole, and nothing else moves.
+    #[test]
+    fn listens_move_to_a_re_released_album() {
+        let d = db();
+        let song = |id: &str, album: &str| format!(r#"{{"video_id":"{id}","album_id":"{album}"}}"#);
+        d.record_listen("old1", &song("old1", "MPREb_old"), 100, 30);
+        d.record_listen("old1", &song("old1", "MPREb_old"), 200, 40);
+        d.record_listen("old2", &song("old2", "MPREb_old"), 300, 50);
+        d.record_listen("new2", &song("new2", "MPREb_new"), 400, 60);
+        d.record_listen("other", &song("other", "MPREb_x"), 500, 70);
+
+        let mut heard = d.album_listens("MPREb_old");
+        heard.sort();
+        assert_eq!(heard, vec![song("old1", "MPREb_old"), song("old2", "MPREb_old")]);
+
+        d.move_listens(&[
+            ("old1".into(), "new1".into(), song("new1", "MPREb_new")),
+            ("old2".into(), "new2".into(), song("new2-fresh", "MPREb_new")),
+        ]);
+        let mut counts = d.play_counts(0);
+        counts.sort();
+        assert_eq!(counts, vec![("new1".into(), 2), ("new2".into(), 2), ("other".into(), 1)]);
+        assert!(d.album_listens("MPREb_old").is_empty(), "the old songs are gone");
+        let mut heard = d.album_listens("MPREb_new");
+        heard.sort();
+        assert_eq!(
+            heard,
+            vec![song("new1", "MPREb_new"), song("new2", "MPREb_new")],
+            "new1 takes the given song; new2 keeps the one it was last played as"
+        );
+        let secs: i64 = d.listened_songs(0, 1_000).iter().map(|s| s.2).sum();
+        assert_eq!(secs, 250, "time heard moves with the plays");
     }
 
     #[test]
@@ -1579,6 +1939,41 @@ mod tests {
     }
 
     #[test]
+    fn local_playlist_track_reordering() {
+        let d = db();
+        let song = |v: &str| (v.to_string(), format!(r#"{{"video_id":"{v}"}}"#));
+        let a = d.create_local_playlist("Mix", 10).unwrap();
+        d.add_local_playlist_tracks(a, &[song("t1"), song("t2"), song("t3")], 20).unwrap();
+
+        let rows = d.local_playlist_tracks(a);
+        assert_eq!(rows.len(), 3);
+        let id1 = rows[0].0;
+        let _id2 = rows[1].0;
+        let id3 = rows[2].0;
+        assert_eq!(
+            rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+            vec![song("t1").1, song("t2").1, song("t3").1]
+        );
+
+        // Move the last one to the front.
+        d.move_local_playlist_track(a, id3, Some(id1), 21).unwrap();
+        let rows = d.local_playlist_tracks(a);
+        assert_eq!(
+            rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+            vec![song("t3").1, song("t1").1, song("t2").1]
+        );
+        assert!(d.local_playlists()[0].first_song.as_deref().unwrap().contains("t3"));
+
+        // Move the first one to the end.
+        d.move_local_playlist_track(a, id3, None, 22).unwrap();
+        let rows = d.local_playlist_tracks(a);
+        assert_eq!(
+            rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+            vec![song("t1").1, song("t2").1, song("t3").1]
+        );
+    }
+
+    #[test]
     fn on_repeat_leaves_local_files_out_and_the_file_is_wal() {
         let path = std::env::temp_dir().join("limusic-plays-purge-test.sqlite");
         std::fs::remove_file(&path).ok();
@@ -1631,6 +2026,52 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// A mirrored lyric cached as "Limusic (Boidu)" reads Limusic, via Boidu, and keeps its pin.
+    #[test]
+    fn opening_the_db_moves_a_mirrored_source_to_via() {
+        let path = std::env::temp_dir().join("limusic-lyrics-via-test.sqlite");
+        std::fs::remove_file(&path).ok();
+        {
+            let d = Db::open(&path).unwrap();
+            let conn = d.0.lock().unwrap();
+            conn.execute_batch("PRAGMA user_version = 3").unwrap();
+            conn.execute(
+                "INSERT INTO lyrics_cache VALUES('m', '{\"source\":\"Limusic (Boidu)\",\"pinned\":true}', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let d = Db::open(&path).unwrap();
+        let row: serde_json::Value =
+            serde_json::from_str(&d.get_lyrics("m", 2, 10).unwrap().unwrap()).unwrap();
+        assert_eq!(row["source"], "Limusic");
+        assert_eq!(row["via"], "Boidu");
+        assert_eq!(row["pinned"], true);
+        drop(d);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Time heard while syncing lyrics (a play far longer than its song) is cut to the song's length.
+    #[test]
+    fn opening_the_db_caps_listens_at_the_song_length() {
+        let path = std::env::temp_dir().join("limusic-listen-cap-test.sqlite");
+        std::fs::remove_file(&path).ok();
+        {
+            let d = Db::open(&path).unwrap();
+            d.record_listen("a", r#"{"video_id":"a","duration":"3:05"}"#, 100, 1800);
+            d.record_listen("a", r#"{"video_id":"a","duration":"3:05"}"#, 200, 90);
+            d.record_listen("b", r#"{"video_id":"b"}"#, 150, 900);
+            d.0.lock().unwrap().execute_batch("PRAGMA user_version = 4").unwrap();
+        }
+        let d = Db::open(&path).unwrap();
+        let mut songs = d.listening(0, 1_000).songs;
+        songs.sort_by_key(|s| s.3);
+        assert_eq!((songs[0].1, songs[0].2), (2, 185 + 90), "capped at 3:05, short play kept");
+        assert_eq!(songs[1].2, 900, "no length, left alone");
+        drop(d);
+        std::fs::remove_file(&path).ok();
+    }
+
     /// A cache row with only the fields a test cares about; the rest are the boring defaults.
     fn row(url: &str, expires_at: i64) -> CachedStream {
         CachedStream {
@@ -1639,9 +2080,12 @@ mod tests {
             expires_at,
             loudness_db: None,
             is_video: None,
+            is_episode: None,
             ping_url: None,
             ping_client: None,
+            watchtime_url: None,
             client: None,
+            artists: None,
         }
     }
 
@@ -1690,6 +2134,7 @@ mod tests {
             &CachedStream {
                 ping_url: Some("https://s.youtube.com/api/stats/playback?docid=x".to_owned()),
                 ping_client: Some("ANDROID_VR_1_65_10".to_owned()),
+                watchtime_url: Some("https://s.youtube.com/api/stats/watchtime?docid=x".to_owned()),
                 ..row("https://x/1", 9_000)
             },
             900,
@@ -1702,9 +2147,17 @@ mod tests {
             Some("https://s.youtube.com/api/stats/playback?docid=x")
         );
         assert_eq!(hit.ping_client.as_deref(), Some("ANDROID_VR_1_65_10"));
+        assert!(hit.watchtime_url.is_some());
 
         let none = d.get_stream("unpinged", 900).unwrap();
         assert!(none.ping_url.is_none() && none.ping_client.is_none());
+
+        // #764: a sent ping is spent, the stream stays cached.
+        d.forget_stream_ping("pinged");
+        let spent = d.get_stream("pinged", 900).unwrap();
+        assert_eq!(spent.url, "https://x/1");
+        assert!(spent.ping_url.is_none() && spent.ping_client.is_none());
+        assert!(spent.watchtime_url.is_none());
     }
 
     /// A replay rebuilds its headers from the recorded client, so it has to survive the cache.
@@ -1753,6 +2206,50 @@ mod tests {
         assert_eq!(l.hours.iter().map(|(_, _, s)| s).sum::<i64>(), 90);
         assert_eq!(l.day_numbers.len(), 4, "the whole history, not the window");
         assert_eq!(l.today, *l.day_numbers.last().unwrap() + 1);
+    }
+
+    /// The night (22 to 5) takes in both sides of midnight and stops short of five o'clock.
+    #[test]
+    fn hour_songs_go_round_midnight() {
+        let d = db();
+        // Local wall-clock times as instants, whatever zone the test runs in.
+        let at = |local: &str| -> i64 {
+            d.0.lock()
+                .unwrap()
+                .query_row("SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER)", [local], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        d.record_listen("late", "L", at("2026-03-01 23:30:00"), 60);
+        d.record_listen("late", "L", at("2026-03-02 01:10:00"), 30);
+        d.record_listen("dawn", "D", at("2026-03-02 05:00:00"), 60);
+        d.record_listen("noon", "N", at("2026-03-02 12:00:00"), 60);
+        assert_eq!(d.hour_songs(0, i64::MAX, 22, 5), vec![("L".to_string(), 2, 90)]);
+        assert_eq!(d.hour_songs(0, i64::MAX, 5, 12), vec![("D".to_string(), 1, 60)]);
+    }
+
+    /// One song's plays fold into local days; another song and the window's end stay out.
+    #[test]
+    fn song_days_count_one_song_per_local_day() {
+        let d = db();
+        let at = |local: &str| -> i64 {
+            d.0.lock()
+                .unwrap()
+                .query_row("SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER)", [local], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        d.record_listen("a", "A", at("2026-03-01 00:10:00"), 60);
+        d.record_listen("a", "A", at("2026-03-01 23:50:00"), 60);
+        d.record_listen("a", "A", at("2026-03-03 12:00:00"), 60);
+        d.record_listen("b", "B", at("2026-03-01 12:00:00"), 60);
+        d.record_listen("a", "A", at("2026-03-04 12:00:00"), 60);
+        assert_eq!(
+            d.song_days("a", 0, at("2026-03-04 00:00:00")),
+            vec![("2026-03-01".to_string(), 2), ("2026-03-03".to_string(), 1)]
+        );
     }
 
     /// On Repeat's old `plays` table moves into `listens`, length standing in for time heard.
@@ -2313,9 +2810,12 @@ mod tests {
             expires_at: later,
             loudness_db: Some(-2.0),
             is_video: Some(true),
+            is_episode: Some(true),
             ping_url: Some("https://s.youtube.com/api/stats/playback".into()),
             ping_client: Some("WEB_REMIX".into()),
+            watchtime_url: Some("https://s.youtube.com/api/stats/watchtime".into()),
             client: Some("VISIONOS".into()),
+            artists: Some("Oricade".into()),
         };
         d.put_stream("fresh", &fresh, now);
         let got = d.get_stream("fresh", now).unwrap_or_else(|| {
@@ -2327,6 +2827,9 @@ mod tests {
             "{tag}"
         );
         assert_eq!(got.ping_client.as_deref(), Some("WEB_REMIX"), "{tag}");
+        assert_eq!(got.artists.as_deref(), Some("Oricade"), "{tag}: #779");
+        assert!(got.watchtime_url.is_some(), "{tag}");
+        assert_eq!(got.is_episode, Some(true), "{tag}");
         // Every one of these releases predates `client`, so the pre-column row has to be gone:
         // its headers cannot be rebuilt. Checked after the round trip above, which is what
         // proves `None` here means "deleted" and not "the query failed".

@@ -16,15 +16,22 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 mod video;
 pub use video::{GlDisplay, Thumbnail, VideoRenderer};
 
+mod decode;
+pub use decode::decode_to_wav;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("mpv: {0}")]
     Mpv(#[from] libmpv2::Error),
-    /// mpv refused a chain carrying the pitch filter, which means this libmpv was built without
+    /// mpv refused a chain carrying the tempo/pitch filter, which means this libmpv was built without
     /// librubberband. Its own answer is `Raw(-9)`, so it needs saying in words: this one reaches
     /// the user as a toast.
-    #[error("Pitch shifting isn't available in this build")]
+    #[error("Tempo and pitch adjustment aren't available in this build")]
     NoPitchFilter,
+    #[error("Reverb isn't available: {0}")]
+    Reverb(String),
+    #[error("Invalid playback effect values")]
+    InvalidParams,
 }
 
 /// Events pumped from mpv's event thread. context/14 §player surface.
@@ -47,6 +54,9 @@ pub enum PlayerEvent {
     Paused(bool),
     /// One track finished normally (EOF) — orchestrator advances the queue.
     TrackEnded,
+    /// Repeat-one started the file over. `loop-file` sends no end-file, so this is the only sign
+    /// a new pass began; the app counts it as a new play (#518).
+    Looped,
     /// One track died (end-file with error, e.g. its URL 403'd). mpv may have auto-advanced
     /// into the next playlist entry or gone idle — the orchestrator asks [`Player::is_idle`].
     TrackFailed(String),
@@ -111,14 +121,56 @@ fn is_ao_init_failed(e: &libmpv2::Error) -> bool {
 pub struct Player {
     decks: Arc<Decks>,
     events: Option<UnboundedReceiver<PlayerEvent>>,
-    /// `(loudness gain dB, pitch semitones)`. mpv's `af` is one global chain, so the two things
-    /// that write to it have to be re-applied together: a bare `set_property("af", ...)` from
-    /// either one would drop the other's filter.
-    af: Mutex<(Option<f64>, i32)>,
-    /// One more filter for the end of the chain, for an app that wants to analyse what plays
-    /// (ytminamp's visualizers read band levels from it via [`Self::af_metadata`]). None: nothing.
-    extra_af: Mutex<Option<String>>,
 }
+
+#[derive(Clone, Copy)]
+struct AudioFilters {
+    // Gain belongs to each track; effects belong to the listening session.
+    gain: [Option<f64>; 2],
+    speed: f64,
+    semitones: i32,
+    reverb: Reverb,
+}
+
+/// Session reverb controls. Dry and wet are independent signal levels, not a crossfade.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reverb {
+    pub enabled: bool,
+    pub preset: u8, // 1..=6: small/medium/large room, medium/large hall, plate.
+    pub dry: u8,
+    pub wet: u8,
+    pub decay: f64,      // Nominal RT60, seconds.
+    pub pre_delay: u16,  // Additional delay of the wet signal, milliseconds.
+    pub damping: u16,    // Wet high-cut frequency, Hz.
+    pub reflections: u8, // Level of the IR's first 80 ms, relative to its later tail.
+}
+
+impl Default for Reverb {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 3,
+            dry: 100,
+            wet: 25,
+            decay: 1.1,
+            pre_delay: 0,
+            damping: 8000,
+            reflections: 100,
+        }
+    }
+}
+
+const REVERB_DECAYS: [f64; 6] = [0.4, 0.7, 1.1, 1.8, 3.2, 1.8];
+
+const REVERB_PRESETS: [(&str, &[u8]); 6] = [
+    ("small-room", include_bytes!("../assets/small-room.wav")),
+    ("medium-room", include_bytes!("../assets/medium-room.wav")),
+    ("large-room", include_bytes!("../assets/large-room.wav")),
+    ("medium-hall", include_bytes!("../assets/medium-hall.wav")),
+    ("large-hall", include_bytes!("../assets/large-hall.wav")),
+    ("plate", include_bytes!("../assets/plate.wav")),
+];
 
 /// One mpv instance plays one file at a time, so an *overlap* needs a second decoder and a second
 /// audio output. Crossfading keeps two: the active deck is what the app hears, the idle one holds
@@ -128,12 +180,25 @@ pub struct Player {
 /// off pays for it. With the setting off, `b` stays empty and every path below is the single-mpv
 /// one it always was (the lookahead goes into mpv's own playlist, gaplessly).
 struct Decks {
+    af: Mutex<AudioFilters>,
+    /// Last committed tempo as f64 bits; the event pump must not wait on effect updates.
+    speed_bits: AtomicU64,
     a: Arc<Mpv>,
     b: OnceLock<Arc<Mpv>>,
     /// Which deck the app is listening to. Events from the other one are dropped.
     active: AtomicUsize,
     /// Crossfade length in milliseconds; 0 is off.
     crossfade_ms: AtomicU64,
+    /// A manual change's fade length in ms while its track opens on the idle deck, 0 when nothing
+    /// is armed. Written before the `loadfile`, whose `FileLoaded` can beat the call back.
+    manual_fade_ms: AtomicU64,
+    /// Where a manual change's track starts, for the Linux output switch in [`start_crossfade`].
+    manual_fade_rewind: AtomicU64,
+    /// A pause landed while that track was still opening: switch decks, don't fade into silence.
+    manual_fade_paused: AtomicBool,
+    /// The URL that arm is for. A `loadfile` replaced by a newer skip still reports
+    /// `FileLoaded`, and its file is not the one to fade in.
+    manual_fade_url: Mutex<Option<String>>,
     /// The volume slider's percent, so a fade can scale the user's own level instead of
     /// overwriting it.
     volume: AtomicI64,
@@ -165,7 +230,15 @@ struct Decks {
     /// into the one behind it. Mirrored here because the trigger runs on the event thread, where
     /// asking mpv for a property can stall the pump.
     loop_file: AtomicBool,
+    /// The URL `load` was told is a live broadcast (#424), so the event thread can tell which
+    /// file is on air by its `path`. By path, not a flag: a gapless advance into the lookahead
+    /// changes the file without a `load`, and the next track must not inherit "live".
+    live_url: Mutex<Option<String>>,
     cache_dir: String,
+    afir_normalization: OnceLock<&'static str>,
+    /// One more filter for the end of each deck's chain ([`Player::set_extra_af`]). Locked after
+    /// `af`, never before.
+    extra_af: Mutex<Option<String>>,
     tx: UnboundedSender<PlayerEvent>,
     /// Music videos waiting for (or attached to) the audio file they belong to. See `video.rs`.
     videos: Mutex<video::Videos>,
@@ -198,6 +271,10 @@ impl Decks {
 
     fn crossfade_secs(&self) -> f64 {
         self.crossfade_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    fn speed(&self) -> f64 {
+        f64::from_bits(self.speed_bits.load(Ordering::Relaxed))
     }
 }
 
@@ -243,13 +320,21 @@ fn new_mpv(cache_dir: &str) -> Result<Mpv, Error> {
     // unwanted sample at EOF and an audible pop between otherwise-continuous tracks. FFmpeg's
     // demuxer rounds the padding correctly without altering the stream bytes.
     mpv.set_property("demuxer", "lavf")?;
+    // A live broadcast (#424) normally arrives as the one rendition the app picked from its HLS
+    // master playlist. When the app hands over the master instead, mpv's default takes the
+    // largest rendition, 1080p muxed picture at ~4.5 Mbit/s for a picture that is never decoded.
+    mpv.set_property("hls-bitrate", "min")?;
     // Open the appended remote entry while the current track is still playing. `gapless-audio`
     // keeps the output device alive, but on its own does not guarantee that the next HTTP stream
     // and demuxer are ready before the buffered tail reaches the playlist boundary.
     mpv.set_property("prefetch-playlist", "yes")?;
     mpv.set_property("cache", "yes")?;
     mpv.set_property("cache-on-disk", "yes")?;
-    mpv.set_property("demuxer-cache-dir", cache_dir)?;
+    // `cache-dir` before mpv 0.36 (Debian 12 ships 0.35.1). Without the fallback an mpv that old
+    // has no player at all.
+    if mpv.set_property("demuxer-cache-dir", cache_dir).is_err() {
+        mpv.set_property("cache-dir", cache_dir)?;
+    }
     // The demuxer runs at mpv's browser-sized defaults otherwise: 150 MiB forward and 50 MiB
     // back, per open file, and the gapless lookahead keeps two open across every transition.
     //
@@ -298,12 +383,44 @@ fn new_mpv(cache_dir: &str) -> Result<Mpv, Error> {
     // Playback then pins at the seek target forever (issue #188). A threshold of 1 forces every
     // real seek to close the connection and open a fresh Range request, which googlevideo
     // answers with a 206.
-    mpv.set_property(
-            "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,reconnect_max_retries=6,reconnect_delay_total_max=30,short_seek_size=1",
-        )?;
+    mpv.set_property("stream-lavf-o", LAVF_FILE_OPTS)?;
     request_mpv_log(&mpv);
     Ok(mpv)
+}
+
+/// ffmpeg's HTTP reader options for one googlevideo file: the reconnect set `new_mpv` explains.
+const LAVF_FILE_OPTS: &str = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,reconnect_max_retries=6,reconnect_delay_total_max=30,short_seek_size=1";
+
+/// The file-local options of an HLS playlist, a broadcast's (#424) or a recording's (#802).
+///
+/// `stream-lavf-o` is emptied: googlevideo sends each segment chunked, with no length, so
+/// `reconnect_streamed` reads its end as "ends prematurely", re-opens it from byte 0 and plays the
+/// tail twice, which the position bar shows as a step back every segment. The hls demuxer retries
+/// a failed segment on its own. (An mpv built with libcurl, 0.42 here, fetches over curl and never
+/// reads these at all; the AppImage's 0.37 uses ffmpeg's reader, where they bite.)
+///
+/// `http_persistent=0`: googlevideo answers a segment request on a reused connection with 400, so
+/// with ffmpeg's default every segment cost a refused request and a warning in the log before the
+/// retry on a new connection got it.
+///
+/// Per file rather than set on the deck, because a playlist is also reached as a crossfade
+/// preload, and the file after it must get the deck's [`LAVF_FILE_OPTS`] back. mpv restores those
+/// when the entry ends. Never as a gapless append: see [`Player::can_enqueue`].
+const HLS_FILE_OPTS: [&str; 2] = ["stream-lavf-o=", "demuxer-lavf-o=http_persistent=0"];
+
+/// Whether `url` is an HLS playlist rather than a file: its path ends in `.m3u8`, which is how
+/// googlevideo names every playlist it serves.
+pub fn is_hls(url: &str) -> bool {
+    url.split(['?', '#']).next().is_some_and(|path| path.ends_with(".m3u8"))
+}
+
+/// [`HLS_FILE_OPTS`] for a playlist, nothing for a file.
+fn hls_opts(url: &str) -> &'static [&'static str] {
+    if is_hls(url) {
+        &HLS_FILE_OPTS
+    } else {
+        &[]
+    }
 }
 
 /// Observe the properties the event loop derives everything from, and run it on its own thread.
@@ -314,8 +431,9 @@ fn spawn_deck_events(mpv: &Arc<Mpv>, deck: usize, decks: Arc<Decks>) -> Result<(
     ev.observe_property("duration", Format::Double, 1)?;
     ev.observe_property("pause", Format::Flag, 2)?;
     ev.observe_property("idle-active", Format::Flag, 3)?;
+    ev.observe_property("path", Format::String, 4)?;
     // YTMinamp: a radio stream's current song (ICY metadata). Unavailable for everything else.
-    ev.observe_property("metadata/by-key/icy-title", Format::String, 4)?;
+    ev.observe_property("metadata/by-key/icy-title", Format::String, 5)?;
     std::thread::Builder::new()
         .name(format!("mpv-events-{deck}"))
         .spawn(move || event_loop(ev, deck, decks))
@@ -333,17 +451,30 @@ impl Player {
         //
         // Here and not in `new_mpv`: the crossfade deck is built lazily, on whatever thread a
         // lookahead happened to land on, and `setlocale` is not thread-safe. By then this has
-        // already run, on the thread that builds the player.
-        unsafe {
+        // already run, on the thread that builds the player. Once per process: a second player
+        // (the Recap's preview) is built on a worker thread while the first one's mpv is running.
+        static LOCALE: std::sync::Once = std::sync::Once::new();
+        LOCALE.call_once(|| unsafe {
             libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
-        }
+        });
         let a = Arc::new(new_mpv(cache_dir)?);
         let (tx, rx) = unbounded_channel();
         let decks = Arc::new(Decks {
+            af: Mutex::new(AudioFilters {
+                gain: [None; 2],
+                speed: 1.0,
+                semitones: 0,
+                reverb: Reverb::default(),
+            }),
+            speed_bits: AtomicU64::new(1.0_f64.to_bits()),
             a: a.clone(),
             b: OnceLock::new(),
             active: AtomicUsize::new(0),
             crossfade_ms: AtomicU64::new(0),
+            manual_fade_ms: AtomicU64::new(0),
+            manual_fade_rewind: AtomicU64::new(0f64.to_bits()),
+            manual_fade_paused: AtomicBool::new(false),
+            manual_fade_url: Mutex::new(None),
             volume: AtomicI64::new(100),
             preloaded: AtomicBool::new(false),
             preload_gen: AtomicU64::new(0),
@@ -352,7 +483,10 @@ impl Player {
             fade_gen: AtomicU64::new(0),
             pending: Mutex::new(None),
             loop_file: AtomicBool::new(false),
+            live_url: Mutex::new(None),
             cache_dir: cache_dir.to_owned(),
+            afir_normalization: OnceLock::new(),
+            extra_af: Mutex::new(None),
             tx,
             videos: Mutex::new(video::Videos::default()),
             video_visible: AtomicBool::new(false),
@@ -360,7 +494,7 @@ impl Player {
             wid: AtomicI64::new(0),
         });
         spawn_deck_events(&a, 0, decks.clone())?;
-        Ok(Player { decks, events: Some(rx), af: Mutex::new((None, 0)), extra_af: Mutex::new(None) })
+        Ok(Player { decks, events: Some(rx) })
     }
 
     /// The deck the app is hearing. Every command below acts on this one.
@@ -405,12 +539,79 @@ impl Player {
     /// ignores the error (as `state::start_current` did) silently plays from 0 instead of the
     /// requested position, so every resume and every failed-track retry restarted at the top
     /// (issue #188). `start=` is applied as part of the load, so there is no window to lose it.
+    ///
+    /// `live` is an HLS playlist of a broadcast on air (#424): it starts at the live edge, and
+    /// it gets the playlist options ([`HLS_FILE_OPTS`]) whatever its URL looks like. A recording's
+    /// playlist gets them from [`is_hls`].
     pub fn load(
         &self,
         url: &str,
         headers: &HashMap<String, String>,
         gain_db: Option<f64>,
         start: Option<f64>,
+        live: bool,
+    ) -> Result<(), Error> {
+        self.load_with(url, headers, gain_db, start, live, &[])
+    }
+
+    /// [`Self::load`] for a WAV served over HTTP while it is still being written (karaoke's
+    /// instrumental of the song that is playing). The header says everything ffmpeg needs, so
+    /// its stream probe is skipped: that probe reads seconds of audio from the start of the file
+    /// before mpv seeks to `start`, and the start of such a file may be the last part written.
+    /// No seekable cache either: what mpv read before the seek may be silence standing in for a
+    /// part not written yet, and a later seek back must ask the server again rather than replay it.
+    pub fn load_wav_stream(
+        &self,
+        url: &str,
+        gain_db: Option<f64>,
+        start: Option<f64>,
+    ) -> Result<(), Error> {
+        let opts = ["demuxer-lavf-probe-info=no", "demuxer-seekable-cache=no"];
+        self.load_with(url, &HashMap::new(), gain_db, start, false, &opts)
+    }
+
+    /// [`Self::load`] for a track the user chose, which fades in over the one playing when
+    /// crossfade is on instead of cutting it. Returns whether it is fading: the overlap starts
+    /// once the new file is open, and until then the old track plays on.
+    ///
+    /// Only for a change to another track. A reload of the same song (karaoke on or off, the
+    /// song/video switch) would overlap the song with itself, a fraction of a second behind, so
+    /// those call [`Self::load`]. A broadcast (`live`, #424) has no track position to fade at and
+    /// always takes the plain load. A skip that lands mid-fade ends that fade first, so it still
+    /// fades from whatever is playing.
+    pub fn load_fading(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        gain_db: Option<f64>,
+        start: Option<f64>,
+        live: bool,
+    ) -> Result<bool, Error> {
+        if live {
+            return self.load(url, headers, gain_db, start, true).map(|()| false);
+        }
+        if self.wants_manual_fade() {
+            self.settle_fade();
+        }
+        if let Some(fade) = self.manual_fade_len() {
+            match self.load_overlapping(url, headers, gain_db, start, fade) {
+                Ok(()) => return Ok(true),
+                Err(e) => {
+                    tracing::warn!(error = %e, "manual crossfade failed, switching tracks directly")
+                }
+            }
+        }
+        self.load(url, headers, gain_db, start, false).map(|()| false)
+    }
+
+    fn load_with(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        gain_db: Option<f64>,
+        start: Option<f64>,
+        live: bool,
+        file_opts: &[&str],
     ) -> Result<(), Error> {
         // Whatever was queued up on the other deck is not what the user asked for. Cut a fade
         // in progress too: a skip during the last seconds of a track should not leave the old one
@@ -423,23 +624,142 @@ impl Player {
         // really let go: `path` goes unavailable only after the teardown, which flushes the audio
         // output. (`idle-active` can't say this, it flips the moment `stop` is issued.) Playing
         // track changes are left alone, the old track is audible there anyway.
-        // ponytail: bounded poll, a few ms in practice; wait on the deck's EndFile event if 50 ms
-        // ever turns out too short.
+        // ponytail: a bounded poll, a few ms in practice. The bound is generous on purpose: 50 ms
+        // ran out on a loaded CI runner, which is the blip back on a slow machine. Wait on the
+        // deck's EndFile event if even this turns out too short.
         if self.mpv().get_property::<bool>("pause").unwrap_or(false) {
             self.mpv().command("stop", &[])?;
-            for _ in 0..50 {
-                if self.mpv().get_property::<String>("path").is_err() {
-                    break;
-                }
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while self.mpv().get_property::<String>("path").is_ok()
+                && std::time::Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
         self.apply_headers(headers)?;
         self.set_gain(gain_db)?;
-        let args = loadfile_args(url, start, loadfile_has_index(self.mpv()));
+        *self.decks.live_url.lock().unwrap() = live.then(|| url.to_owned());
+        // A broadcast always starts at its live edge: a resume point or a host's position is a
+        // track position, and as an offset into the DVR window it lands hours behind (#424).
+        let start = start.filter(|_| !live);
+        let hls = if live { &HLS_FILE_OPTS[..] } else { hls_opts(url) };
+        let opts: Vec<&str> = file_opts.iter().chain(hls).copied().collect();
+        let args = loadfile_args(url, start, &opts, loadfile_has_index(self.mpv()));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.mpv().command("loadfile", &refs)?;
         Ok(())
+    }
+
+    /// Whether this change should overlap at all: crossfade is on, and there is a track playing
+    /// to fade out of.
+    fn wants_manual_fade(&self) -> bool {
+        self.decks.crossfade_ms.load(Ordering::Relaxed) > 0
+            && !self.is_idle()
+            && !self.mpv().get_property::<bool>("pause").unwrap_or(true)
+    }
+
+    /// Finish an overlap that is still running, so the deck fading out is free to load the track
+    /// the user just picked. The ramp thread owns that teardown, hence the wait: `fading` only
+    /// clears after it has stopped the deck.
+    fn settle_fade(&self) {
+        if !self.decks.fading.load(Ordering::Acquire) {
+            return;
+        }
+        self.cancel_fade();
+        for _ in 0..40 {
+            if !self.decks.fading.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tracing::warn!("a fade did not settle in time, switching tracks directly");
+    }
+
+    /// How long a manual change should overlap, or `None` for the hard cut.
+    ///
+    /// The length is clamped to what is left of the outgoing track, as [`fade_due`] does for an
+    /// automatic fade, and under [`MIN_MANUAL_FADE`] there is nothing to hear.
+    fn manual_fade_len(&self) -> Option<f64> {
+        if self.decks.crossfade_ms.load(Ordering::Relaxed) == 0
+            || self.decks.fading.load(Ordering::Acquire)
+            || self.is_idle()
+            || self.mpv().get_property::<bool>("pause").unwrap_or(true)
+        {
+            return None;
+        }
+        let speed = self.decks.speed();
+        let left = match (
+            self.mpv().get_property::<f64>("duration"),
+            self.mpv().get_property::<f64>("time-pos"),
+        ) {
+            (Ok(duration), Ok(pos)) if duration.is_finite() && pos.is_finite() => {
+                (duration - pos) / speed
+            }
+            _ => f64::INFINITY,
+        };
+        let fade = self.decks.crossfade_secs().min(left);
+        (fade >= MIN_MANUAL_FADE).then_some(fade)
+    }
+
+    /// Start the new track on the idle deck, silent and paused, and arm the overlap for when that
+    /// deck reports the file, so the outgoing track plays on through the resolve.
+    ///
+    /// [`preload`] plus what a track the app is moving to needs and a lookahead doesn't: its own
+    /// headers and loudness gain, and its `start=` position.
+    fn load_overlapping(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        gain_db: Option<f64>,
+        start: Option<f64>,
+        fade: f64,
+    ) -> Result<(), Error> {
+        self.drop_preload(true);
+        let deck = self.decks.idle_deck();
+        let mpv = self.idle_mpv()?;
+        let src = self.decks.active_mpv();
+        for key in INHERITED {
+            if let Ok(v) = src.get_property::<String>(key) {
+                let _ = mpv.set_property(key, v.as_str());
+            }
+        }
+        set_headers(&mpv, headers)?;
+        set_deck_gain(&self.decks, deck, gain_db)?;
+        // Repeat-one is a deck property, and the deck taking over has to carry it too.
+        set_deck_loop_file(&mpv, self.decks.loop_file.load(Ordering::Relaxed))?;
+        mpv.set_property("pause", true)?;
+        mpv.set_property("volume", 0.0)?;
+        // Off the audio device until the fade starts it, as for a lookahead.
+        #[cfg(target_os = "linux")]
+        mpv.set_property("ao", "null")?;
+        // `deck_swapped` looks the picture up by what the deck has loaded, and the swap follows
+        // this file's `FileLoaded` too closely for that read to land first.
+        self.decks.videos.lock().unwrap().set_loaded(deck, url);
+        // A recording served as an HLS playlist needs its own options here as in `load` (#802).
+        let args = loadfile_args(url, start, hls_opts(url), loadfile_has_index(&mpv));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        // Armed before the command: the fade starts from the event it can raise inside it.
+        *self.decks.manual_fade_url.lock().unwrap() = Some(url.to_owned());
+        self.decks.manual_fade_rewind.store(start.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+        self.decks.manual_fade_paused.store(false, Ordering::Release);
+        self.decks
+            .preload_armed
+            .store(self.decks.preload_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.decks.manual_fade_ms.store((fade * 1000.0) as u64, Ordering::Release);
+        mpv.command("loadfile", &refs)?;
+        Ok(())
+    }
+
+    /// Whether [`Self::enqueue`] can take `url`. Not an HLS playlist while crossfade is off: the
+    /// appended entry is opened early by `prefetch-playlist`, with the options of the file playing
+    /// then, so a playlist would get [`LAVF_FILE_OPTS`] whatever its own say, and on an mpv that
+    /// reads HTTP through ffmpeg (the AppImage's 0.37) every segment end logged "Will reconnect"
+    /// (#802). Loaded on its own turn instead, it keeps [`HLS_FILE_OPTS`]. A crossfade preload is
+    /// such a load, on the other deck. The reverse, a file appended behind a playlist, opens with
+    /// the playlist's options, which only drops ffmpeg's reconnects, and a file reaches mpv through
+    /// the chunking proxy, which does its own.
+    pub fn can_enqueue(&self, url: &str) -> bool {
+        self.decks.crossfade_ms.load(Ordering::Relaxed) > 0 || !is_hls(url)
     }
 
     /// Append the next track for a gapless transition (the 1-track lookahead). context/14.
@@ -457,13 +777,19 @@ impl Player {
         //
         // Under the lock, because the end of a fade clears `fading` and takes `pending` under the
         // same one. Either this hands the URL over and the ramp thread picks it up, or the fade
-        // has already finished and it is preloaded here; never neither.
-        {
-            let mut pending = self.decks.pending.lock().unwrap();
-            if self.decks.fading.load(Ordering::Acquire) {
-                *pending = Some(url.to_owned());
-                return Ok(());
-            }
+        // has already finished and it is preloaded here; never neither. `start_crossfade` raises
+        // `fading` and drops the arm under it too, so the handoff from an armed change to a running
+        // fade has no moment where neither flag holds a lookahead back.
+        let mut pending = self.decks.pending.lock().unwrap();
+        if self.decks.fading.load(Ordering::Acquire) {
+            *pending = Some(url.to_owned());
+            return Ok(());
+        }
+        // A manual change's own track is opening on the idle deck. Loading over it would play
+        // the song after the one the user asked for; the ramp thread takes this instead.
+        if self.decks.manual_fade_ms.load(Ordering::Acquire) > 0 {
+            *pending = Some(url.to_owned());
+            return Ok(());
         }
         let idle = self.idle_mpv()?;
         preload(&self.decks, &idle, url)
@@ -471,11 +797,16 @@ impl Player {
 
     /// Crossfade length, or `None`/under a second to turn it off. Applies from the next track
     /// change; whatever is already loaded keeps the transition it was primed with.
-    pub fn set_crossfade(&self, secs: Option<f64>) {
+    ///
+    /// Returns true when crossfading itself turned on or off (not for a new length). The next
+    /// track then sits in the wrong place: a preload on the idle deck is dropped here when it
+    /// turns off, and an mpv append stays where a preload belongs when it turns on, so the caller
+    /// has to prime the lookahead again.
+    pub fn set_crossfade(&self, secs: Option<f64>) -> bool {
         let ms = secs
             .filter(|s| s.is_finite() && *s >= 1.0)
             .map_or(0, |s| (s.min(10.0) * 1000.0) as u64);
-        self.decks.crossfade_ms.store(ms, Ordering::Relaxed);
+        let was = self.decks.crossfade_ms.swap(ms, Ordering::Relaxed);
         if ms == 0 {
             // Otherwise a track loaded onto the idle deck stays there for the rest of the
             // session, holding a demuxer and a disk cache open on a URL that expires. The fade
@@ -483,21 +814,34 @@ impl Player {
             // transition, not this one.
             self.drop_preload(false);
         }
+        (was > 0) != (ms > 0)
     }
 
     /// Forget the track waiting on the idle deck. A no-op without crossfading, where the lookahead
     /// lives in mpv's own playlist and `playlist-clear` is what drops it.
     ///
     /// `cut_fade` also stops a fade-out in progress. Off for a queue edit (the transition the user
-    /// is hearing is not what changed), on for an explicit load.
+    /// is hearing is not what changed), on for an explicit load. Off leaves a manual change that is
+    /// still opening alone too: the app has already moved its queue to that track.
     fn drop_preload(&self, cut_fade: bool) {
         *self.decks.pending.lock().unwrap() = None;
+        // Dropping the arm here would leave the track the user picked silent on the idle deck while
+        // the app plays something else, and the generation has to survive as well or the
+        // `FileLoaded` the arm waits on is no longer recognised as an armed load.
+        if !cut_fade && self.decks.manual_fade_ms.load(Ordering::Acquire) > 0 {
+            return;
+        }
         // Before anything else: a `loadfile` still in flight must not publish itself after this.
         self.decks.preload_gen.fetch_add(1, Ordering::SeqCst);
+        // A manual change's track waiting here goes with it: whoever dropped this is moving on.
+        let armed = self.decks.manual_fade_ms.swap(0, Ordering::AcqRel) > 0;
+        *self.decks.manual_fade_url.lock().unwrap() = None;
+        self.decks.manual_fade_paused.store(false, Ordering::Release);
         if cut_fade {
             self.cancel_fade();
         }
-        if self.decks.preloaded.swap(false, Ordering::AcqRel) {
+        // `armed` covers the window before `preloaded` is set, when a file is already on its way.
+        if self.decks.preloaded.swap(false, Ordering::AcqRel) || armed {
             if let Some(m) = self.decks.mpv(self.decks.idle_deck()) {
                 let _ = m.command("stop", &[]);
             }
@@ -548,8 +892,21 @@ impl Player {
         self.mpv().get_property::<bool>("idle-active").unwrap_or(true)
     }
 
+    /// Whether two decks are overlapping right now, automatic or manual.
+    pub fn is_crossfading(&self) -> bool {
+        self.decks.fading.load(Ordering::Acquire)
+    }
+
+    /// True when mpv is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.mpv().get_property::<bool>("pause").unwrap_or(false)
+    }
+
     pub fn play(&self) -> Result<(), Error> {
+        // Under the swap lock, like `pause` and `toggle`: see `start_crossfade`.
+        let _swap = self.decks.pending.lock().unwrap();
         self.mpv().set_property("pause", false)?;
+        self.note_manual_fade_pause();
         Ok(())
     }
 
@@ -558,25 +915,41 @@ impl Player {
     /// silence for the rest of the fade. Every pause in the app comes through here, media keys and
     /// MPRIS included.
     pub fn pause(&self) -> Result<(), Error> {
+        let _swap = self.decks.pending.lock().unwrap();
         self.cancel_fade();
         self.mpv().set_property("pause", true)?;
+        self.note_manual_fade_pause();
         Ok(())
     }
 
     /// Play/pause. Same reason as [`Self::pause`]: only one deck would answer the cycle. (A fade
     /// can't be running while paused, so this is a no-op on the way back up.)
     pub fn toggle(&self) -> Result<(), Error> {
+        let _swap = self.decks.pending.lock().unwrap();
         self.cancel_fade();
         self.mpv().command("cycle", &["pause"])?;
+        self.note_manual_fade_pause();
         Ok(())
+    }
+
+    /// A pause landed while a manual change's track was still opening: switch decks hard and leave
+    /// the new track paused, rather than fading two tracks into silence.
+    fn note_manual_fade_pause(&self) {
+        if self.decks.manual_fade_ms.load(Ordering::Acquire) > 0 {
+            let paused = self.mpv().get_property::<bool>("pause").unwrap_or(false);
+            self.decks.manual_fade_paused.store(paused, Ordering::Release);
+        }
     }
 
     /// Loop the current file seamlessly (repeat-one). mpv restarts the file at EOF *without*
     /// emitting end-file, so the queue logic upstream never advances while this is on — by design.
     pub fn set_loop_file(&self, on: bool) -> Result<(), Error> {
+        // Under the swap lock, which `start_crossfade` flips the active deck and writes this same
+        // property under: without it a toggle landing mid-swap was applied to the deck being faded
+        // out and lost.
+        let _swap = self.decks.pending.lock().unwrap();
         self.decks.loop_file.store(on, Ordering::Relaxed);
-        self.mpv().set_property("loop-file", if on { "inf" } else { "no" })?;
-        Ok(())
+        set_deck_loop_file(self.mpv(), on)
     }
 
     /// Absolute seek in seconds.
@@ -594,15 +967,32 @@ impl Player {
         Ok(())
     }
 
+    /// The file playing is the broadcast `load` was told about (#424). By `path`, like the event
+    /// thread's `on_air`: the lookahead that follows a track is never live.
+    fn on_air(&self) -> bool {
+        let live = self.decks.live_url.lock().unwrap();
+        live.is_some() && self.mpv().get_property::<String>("path").ok() == *live
+    }
+
     /// YTMinamp: the next file loaded is a live stream (internet radio), or not. A stream never
     /// ends, so its disk cache would grow for as long as it plays: streams cache in memory, within
-    /// the demuxer's byte limits. Takes effect at the next `load`.
+    /// the demuxer's byte limits. Takes effect at each deck's next `load`; both decks, so a
+    /// crossfade's next track doesn't inherit what the other one last played.
     pub fn set_live(&self, live: bool) -> Result<(), Error> {
-        self.mpv().set_property("cache-on-disk", if live { "no" } else { "yes" })?;
+        for deck in 0..2 {
+            if let Some(mpv) = self.decks.mpv(deck) {
+                mpv.set_property("cache-on-disk", if live { "no" } else { "yes" })?;
+            }
+        }
         Ok(())
     }
 
     pub fn seek(&self, position_secs: f64) -> Result<(), Error> {
+        // A broadcast's timeline is its DVR window, not a track (#424): a position from the UI,
+        // a media key or a Listen Together host means nothing in it.
+        if self.on_air() {
+            return Ok(());
+        }
         // Scrubbing is aimed at the track that is playing, which during an overlap is the
         // incoming deck. The outgoing one has nothing to do with the new position.
         self.cancel_fade();
@@ -673,18 +1063,7 @@ impl Player {
     }
 
     fn apply_headers(&self, headers: &HashMap<String, String>) -> Result<(), Error> {
-        // User-Agent has its own mpv property; everything else joins http-header-fields.
-        if let Some(ua) = headers.get("User-Agent").or_else(|| headers.get("user-agent")) {
-            self.mpv().set_property("user-agent", ua.as_str())?;
-        }
-        let fields: String = headers
-            .iter()
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        self.mpv().set_property("http-header-fields", fields.as_str())?;
-        Ok(())
+        set_headers(self.mpv(), headers)
     }
 
     /// Apply a per-track loudness gain (dB) as an mpv `volume` audio filter. context/14. Kept
@@ -698,80 +1077,340 @@ impl Player {
     // round-trip (a few ms) and the filter chain reinits mid-stream. If that ever clicks audibly,
     // keep one labelled filter (`af=@gain:lavfi=[volume=0dB]`) and retune it with `af-command`.
     pub fn set_gain(&self, gain_db: Option<f64>) -> Result<(), Error> {
-        self.af.lock().unwrap().0 = gain_db;
-        self.apply_af()
+        set_deck_gain(&self.decks, self.decks.active.load(Ordering::SeqCst), gain_db)
     }
 
-    /// Tempo, 0.25–2.0. Pitch is unaffected: `audio-pitch-correction` (mpv's default) time-stretches
-    /// rather than resamples, so this is Metrolist's `PlaybackParameters.speed` exactly.
+    /// Tempo, 0.5–2.0. Rubber Band time-stretches without shifting pitch whenever speed != 1.
     pub fn set_speed(&self, speed: f64) -> Result<(), Error> {
-        self.mpv().set_property("speed", speed.clamp(0.25, 2.0))?;
-        Ok(())
+        let af = *self.decks.af.lock().unwrap();
+        self.set_playback_params(speed, af.semitones, af.reverb)
     }
 
     /// Pitch shift in semitones, −12..=12 (one octave either way), via the rubberband filter.
-    /// Independent of [`Self::set_speed`]: rubberband takes over the time-stretch mpv would
-    /// otherwise do with scaletempo2, and shifts pitch on top of it.
-    // ponytail: native `rubberband` only. A libmpv built without librubberband errors out and the
-    // command surfaces that to the user; wire the `lavfi=[rubberband=pitch=...]` fallback if a
-    // Windows/macOS build ever turns up without it.
+    /// Independent of [`Self::set_speed`]: the same Rubber Band filter handles both controls.
     pub fn set_pitch(&self, semitones: i32) -> Result<(), Error> {
-        let wanted = semitones.clamp(-12, 12);
-        let previous = std::mem::replace(&mut self.af.lock().unwrap().1, wanted);
-        if let Err(e) = self.apply_af() {
-            // No librubberband in this build: mpv rejects the *whole* chain, loudness gain
-            // included, so put the old value back rather than leave every later set_gain failing.
-            // (mpv never applied the bad chain, so this restores what is already playing.)
-            self.af.lock().unwrap().1 = previous;
-            let _ = self.apply_af();
-            return Err(if wanted == 0 { e } else { Error::NoPitchFilter });
+        let af = *self.decks.af.lock().unwrap();
+        self.set_playback_params(af.speed, semitones, af.reverb)
+    }
+
+    /// One serialized, rollback-safe update on both decks.
+    pub fn set_playback_params(
+        &self,
+        speed: f64,
+        semitones: i32,
+        reverb: Reverb,
+    ) -> Result<(), Error> {
+        if !speed.is_finite()
+            || !(0.5..=2.0).contains(&speed)
+            || !(-12..=12).contains(&semitones)
+            || !(1..=6).contains(&reverb.preset)
+            || reverb.dry > 100
+            || reverb.wet > 100
+            || reverb.reflections > 100
+            || !reverb.decay.is_finite()
+            || !(0.1..=10.0).contains(&reverb.decay)
+            || reverb.pre_delay > 200
+            || !(500..=20000).contains(&reverb.damping)
+        {
+            return Err(Error::InvalidParams);
         }
+        let mut af = self.decks.af.lock().unwrap();
+        if reverb.enabled && reverb.wet != 0 {
+            ensure_reverb_asset(&self.decks, reverb.preset)?;
+        }
+        let previous = *af;
+        let wanted = AudioFilters { speed, semitones, reverb, ..previous };
+        for deck in 0..2 {
+            // Audible Reverb embeds a fixed tempo in lavfi; other speed updates retain stretch state.
+            let result = if previous.semitones == semitones
+                && previous.reverb == reverb
+                && (semitones != 0 || (previous.speed == 1.0) == (speed == 1.0))
+                && (!reverb.enabled || reverb.wet == 0 || previous.speed == speed)
+            {
+                self.decks
+                    .mpv(deck)
+                    .map_or(Ok(()), |m| m.set_property("speed", speed).map_err(Error::from))
+            } else {
+                apply_filters(&self.decks, deck, &wanted)
+            };
+            if let Err(e) = result {
+                for rollback in 0..2 {
+                    let _ = apply_filters(&self.decks, rollback, &previous);
+                }
+                return Err(e);
+            }
+        }
+        *af = wanted;
+        self.decks.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
         Ok(())
     }
 
-    /// Append `filter` (mpv `af` syntax, give it a `@label`) to the end of the chain, or take it
-    /// off with None. Rebuilds the chain, so set it once rather than per track. A filter mpv
-    /// can't build is refused and the chain left as it was.
+    /// Append `filter` (mpv `af` syntax, give it a `@label`) to the end of both decks' chains, or
+    /// take it off with None, for an app that wants to analyse what plays (ytminamp's visualizers
+    /// read band levels from it via [`Self::af_metadata`]). Rebuilds the chains, so set it once
+    /// rather than per track. A filter mpv can't build is refused and the chains left as they were.
     pub fn set_extra_af(&self, filter: Option<&str>) -> Result<(), Error> {
-        let previous = std::mem::replace(&mut *self.extra_af.lock().unwrap(), filter.map(str::to_owned));
-        if let Err(e) = self.apply_af() {
-            *self.extra_af.lock().unwrap() = previous;
-            let _ = self.apply_af();
-            return Err(e);
+        let af = self.decks.af.lock().unwrap();
+        let previous = std::mem::replace(&mut *self.decks.extra_af.lock().unwrap(), filter.map(str::to_owned));
+        for deck in 0..2 {
+            if let Err(e) = apply_filters(&self.decks, deck, &af) {
+                *self.decks.extra_af.lock().unwrap() = previous;
+                for rollback in 0..2 {
+                    let _ = apply_filters(&self.decks, rollback, &af);
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
 
     /// Retune a running filter without rebuilding the chain (mpv's `af-command`): send `command`
     /// `argument` to the filters called `target` inside the one labelled `label` (an ffmpeg
-    /// filter's runtime commands, e.g. an `equalizer`'s `g`). Goes to the deck playing.
+    /// filter's runtime commands, e.g. an `equalizer`'s `g`). The deck being heard only: the other
+    /// one is often opening the next track, and a command waits for that. A caller that retunes
+    /// this way hands the new settings to [`Self::note_extra_af`], so a deck whose chain is
+    /// rebuilt (at a fade, a track's gain) starts from them.
     pub fn af_command(&self, label: &str, command: &str, argument: &str, target: &str) -> Result<(), Error> {
         self.mpv().command("af-command", &[label, command, argument, target])?;
         Ok(())
     }
 
-    /// The metadata the filter labelled `label` attached to the audio it last passed (mpv's
-    /// `af-metadata/<label>`), as mpv's JSON object string; None before it has any.
+    /// Replace the filter [`Self::set_extra_af`] installed with the same filter tuned as it is now,
+    /// without rebuilding any chain: what the next rebuild uses. Nothing when none is installed.
+    pub fn note_extra_af(&self, filter: &str) {
+        if let Some(extra) = self.decks.extra_af.lock().unwrap().as_mut() {
+            filter.clone_into(extra);
+        }
+    }
+
+    /// The metadata the filter labelled `label` attached to the audio it last passed on the deck
+    /// being heard (mpv's `af-metadata/<label>`), as mpv's JSON object string; None before it has any.
     pub fn af_metadata(&self, label: &str) -> Option<String> {
         self.mpv().get_property::<String>(&format!("af-metadata/{label}")).ok()
     }
 
-    fn apply_af(&self) -> Result<(), Error> {
-        let (gain_db, semitones) = *self.af.lock().unwrap();
-        let mut chain = af_chain(gain_db, semitones);
-        if let Some(extra) = self.extra_af.lock().unwrap().as_deref() {
-            if !chain.is_empty() {
-                chain.push(',');
-            }
-            chain.push_str(extra);
-        }
-        self.mpv().set_property("af", chain.as_str())?;
-        Ok(())
+    pub fn speed(&self) -> f64 {
+        self.decks.speed()
+    }
+
+    /// Where the audio being heard is right now, in seconds, for a caller that has to stamp an
+    /// instant (the lyric editor's taps). `None` with nothing loaded.
+    ///
+    /// `audio-pts`, not `time-pos`: mpv works `audio-pts` out from the output's buffer on every
+    /// read, while `time-pos` is whatever the last pass of its play loop left, up to a buffer
+    /// behind. Read every ~17 ms against the wall clock over a local tone (mpv 0.41, PipeWire and
+    /// the null output alike), `audio-pts` strayed 0.1-0.2 ms from a straight line at 1x, 0.75x
+    /// and 0.5x, and `time-pos` 85-98 ms at 1x. A read costs about 20 microseconds.
+    pub fn clock(&self) -> Option<f64> {
+        let mpv = self.mpv();
+        mpv.get_property::<f64>("audio-pts").or_else(|_| mpv.get_property::<f64>("time-pos")).ok()
+    }
+
+    pub fn playback_params(&self) -> (f64, i32, Reverb) {
+        let af = self.decks.af.lock().unwrap();
+        (af.speed, af.semitones, af.reverb)
     }
 }
 
-/// The whole `af` chain: loudness gain, then pitch. Empty when neither is in play, so the default
-/// path stays exactly the filterless one it was before pitch existed.
+fn reverb_path(decks: &Decks, preset: u8) -> std::path::PathBuf {
+    // clear_caches removes audio files at the cache root; the embedded effect is not a stream.
+    let name = REVERB_PRESETS[preset as usize - 1].0;
+    std::path::Path::new(&decks.cache_dir).join("effects").join(format!("reverb-{name}-v1.wav"))
+}
+
+fn ensure_reverb_asset(decks: &Decks, preset: u8) -> Result<std::path::PathBuf, Error> {
+    let path = reverb_path(decks, preset);
+    let bytes = REVERB_PRESETS[preset as usize - 1].1;
+    // Versioned assets need only a size check; valid extra WAV chunks can stay in place.
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= bytes.len() as u64) {
+        let error = |e: std::io::Error| Error::Reverb(e.to_string());
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(error)?;
+        let temporary = path.with_extension("wav.tmp");
+        std::fs::write(&temporary, bytes).map_err(error)?;
+        std::fs::rename(&temporary, &path).map_err(error)?;
+    }
+    Ok(path)
+}
+
+fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Error> {
+    let Some(mpv) = decks.mpv(deck) else { return Ok(()) };
+    let mut chain = af_chain(af.gain[deck], 0, 1.0);
+    if af.reverb.enabled {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        if af.reverb.wet == 0 {
+            // A silent wet path needs no room DSP; retain dry gain and peak protection.
+            let graph = format!(
+                "volume={},alimiter=limit=1:level=disabled:latency=1",
+                f64::from(af.reverb.dry) / 100.0
+            );
+            chain.push_str(&format!("@reverb:lavfi=graph=%{}%{graph}:o=%9%threads=1", graph.len()));
+        } else {
+            let path = ensure_reverb_asset(decks, af.reverb.preset)?;
+            let normalization = if let Some(option) = decks.afir_normalization.get() {
+                *option
+            } else {
+                // Release tags and git builds do not have consistently parseable version strings.
+                // Probe the actual option once without touching either playing deck.
+                let option = choose_afir_normalization(|option| {
+                    let graph = format!(
+                        "[in]asplit[signal][ir];[ir]atrim=end_sample=1[impulse];\
+                         [signal][impulse]afir={option}[out]"
+                    );
+                    validate_lavfi(&format!("lavfi=graph=%{}%{graph}", graph.len()))
+                })
+                .map_err(|e| Error::Reverb(e.to_string()))?;
+                let _ = decks.afir_normalization.set(option);
+                option
+            };
+            chain.push_str(&reverb_filter(&path, af.reverb, normalization, af.speed, af.semitones));
+        }
+    }
+    // The audible room graph already stretches its input; never add a second Rubber Band.
+    let stretch = if af.reverb.enabled && af.reverb.wet != 0 {
+        String::new()
+    } else {
+        af_chain(None, af.semitones, af.speed)
+    };
+    if !stretch.is_empty() {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(&stretch);
+    }
+    if let Some(extra) = decks.extra_af.lock().unwrap().as_deref() {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(extra);
+    }
+    set_filter_chain(mpv, &chain).map_err(|e| {
+        if af.reverb.enabled {
+            Error::Reverb(e.to_string())
+        } else if af.semitones != 0 || af.speed != 1.0 {
+            Error::NoPitchFilter
+        } else {
+            Error::Mpv(e)
+        }
+    })?;
+    mpv.set_property("speed", af.speed)?;
+    Ok(())
+}
+
+fn set_filter_chain(mpv: &Mpv, chain: &str) -> Result<(), libmpv2::Error> {
+    // `af set` initializes the graph and reports failure; writing the `af` property does not.
+    // Cold decks only store the chain; probe effect graphs before accepting them.
+    let needs_probe = chain.contains("@reverb") || chain.contains(pitch_filter());
+    if needs_probe && mpv.get_property::<MpvNode>("audio-out-params").is_err() {
+        validate_lavfi(chain)?;
+    }
+    mpv.command("af", &["set", &quoted(chain)])
+}
+
+fn choose_afir_normalization(
+    mut probe: impl FnMut(&str) -> Result<(), libmpv2::Error>,
+) -> Result<&'static str, libmpv2::Error> {
+    // New FFmpeg still accepts gtype but ignores it, so always try irnorm first.
+    if probe("irnorm=-1").is_ok() {
+        return Ok("irnorm=-1");
+    }
+    probe("gtype=none")?;
+    Ok("gtype=none")
+}
+
+fn validate_lavfi(chain: &str) -> Result<(), libmpv2::Error> {
+    #[cfg(test)]
+    FILTER_PROBES.set(FILTER_PROBES.get() + 1);
+    let probe = Mpv::new()?;
+    probe.set_property("ao", "null")?;
+    probe.set_property("vid", "no")?;
+    probe.set_property("pause", true)?;
+    probe.command("loadfile", &["av://lavfi:anullsrc=r=48000:cl=stereo", "replace"])?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while probe.get_property::<MpvNode>("audio-out-params").is_err() {
+        if std::time::Instant::now() >= deadline {
+            return Err(libmpv2::Error::Raw(libmpv2::mpv_error::Command));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    probe.command("af", &["set", &quoted(chain)])
+}
+
+fn reverb_filter(
+    path: &std::path::Path,
+    reverb: Reverb,
+    normalization: &str,
+    speed: f64,
+    semitones: i32,
+) -> String {
+    // Two parsers: amovie's option value, then lavfi's graph. Escape both, including Windows
+    // drive letters and cache directories containing apostrophes, spaces, or graph delimiters.
+    let filename: String = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .chars()
+        .flat_map(|c| if "\\': ".contains(c) { vec!['\\', c] } else { vec![c] })
+        .flat_map(|c| if "\\'[],;".contains(c) { vec!['\\', c] } else { vec![c] })
+        .collect();
+    // afir's dry/wet options are input/output gain, NOT a dry/wet blend. Mix explicitly.
+    // Keep the song at unity gain and add reflections at an independent wet level.
+    // Changing presets, seeking, or skipping rebuilds the room and resets its tail.
+    // Stretch the song inside lavfi, before the room, so no native speed metadata enters lavfi.
+    let pitch = lavfi_stretch(speed, semitones);
+    let stretch = REVERB_DECAYS[reverb.preset as usize - 1] / reverb.decay;
+    let rate = (48000.0 * stretch).round() as u32;
+    let dry = f64::from(reverb.dry) / 100.0;
+    let wet = f64::from(reverb.wet) / 100.0;
+    let reflections = f64::from(reverb.reflections) / 100.0;
+    let early = 0.08;
+    let pre_delay = reverb.pre_delay;
+    let energy = stretch.sqrt(); // Stretching the IR must not multiply its energy.
+    let timing = if speed != 1.0 {
+        format!(",asetpts=(PTS-STARTPTS)*{speed}+STARTPTS")
+    } else {
+        String::new()
+    };
+    let graph = format!(
+        "amovie=filename={filename},asetrate={rate},aresample=48000,\
+         aeval=exprs='val(ch)*if(lt(t,{early}),{reflections},1)':c=same,volume={energy}[ir];\
+         [in]{pitch}aformat=sample_rates=48000:channel_layouts=stereo,asplit[dry][src];\
+         [src][ir]afir=dry=1:wet=1:irfmt=input:irgain=1:{normalization}:minp=1024:maxp=8192,\
+         lowpass=f={},adelay={}:all=1[wet];\
+         [dry][wet]amix=inputs=2:weights='{dry} {wet}':normalize=0,\
+         alimiter=limit=1:level=disabled:latency=1{timing}[out]",
+        reverb.damping, pre_delay
+    );
+    // Length quoting protects mpv's parser from delimiters inside the lavfi graph.
+    // 1024-sample initial blocks (~21 ms at 48 kHz) trade buffering for less CPU work.
+    // Larger tail blocks save long-decay work.
+    // One worker avoids coordinating channel jobs in this small stereo graph.
+    let mut filter = format!("@reverb:lavfi=graph=%{}%{graph}:o=%9%threads=1", graph.len());
+    if speed != 1.0 {
+        // Consume mpv's speed command and restore source-clock metadata without another stretch.
+        // scale*speed=1 with no overlap/search copies the graph's samples unchanged.
+        filter.push_str(&format!(",scaletempo=scale={}:overlap=0:search=0", 1.0 / speed));
+    }
+    filter
+}
+
+fn lavfi_stretch(speed: f64, semitones: i32) -> String {
+    if speed == 1.0 && semitones == 0 {
+        return String::new();
+    }
+    // FFmpeg exposes no engine option; its integer window passes EngineFiner | WindowShort to
+    // Rubber Band's C API. These R3 options match the native short/shifted settings.
+    // Its real-time wrapper can truncate or pad the EOF block.
+    format!(
+        "{}=tempo={speed}:pitch={}:window={}:formant=shifted:\
+         transients=mixed:pitchq=consistency:channels=together,",
+        pitch_filter(),
+        2f64.powf(semitones as f64 / 12.0),
+        0x20100000
+    )
+}
+
+/// Loudness gain, then tempo/pitch. Normal speed and zero Pitch bypass Rubber Band.
 ///
 /// A positive gain carries a limiter: lifting a quiet track pushes its peaks past full scale, and
 /// without one they would clip at the output. Its threshold is full scale (`limit=1`), so it only
@@ -781,7 +1420,7 @@ impl Player {
 /// `latency=1` is essential for gapless playback: alimiter looks 5 ms ahead, and latency
 /// compensation trims that initial delay and drains the same number of buffered samples at EOF
 /// instead of dropping the outgoing tail when mpv rebuilds the graph for the next playlist entry.
-fn af_chain(gain_db: Option<f64>, semitones: i32) -> String {
+fn af_chain(gain_db: Option<f64>, semitones: i32, speed: f64) -> String {
     let mut chain = Vec::new();
     match gain_db {
         Some(g) if g > 0.0 => {
@@ -790,10 +1429,11 @@ fn af_chain(gain_db: Option<f64>, semitones: i32) -> String {
         Some(g) => chain.push(format!("lavfi=[volume={g}dB]")),
         None => {}
     }
-    if semitones != 0 {
+    if semitones != 0 || speed != 1.0 {
         // Semitones → frequency multiplier (equal temperament).
+        // Short windows reduce processing latency; shifted formants follow the pitch change.
         chain.push(format!(
-            "{}=pitch-scale={}",
+            "{}=window=short:formant=shifted:pitch-scale={}",
             pitch_filter(),
             2f64.powf(semitones as f64 / 12.0)
         ));
@@ -801,15 +1441,18 @@ fn af_chain(gain_db: Option<f64>, semitones: i32) -> String {
     chain.join(",")
 }
 
-/// Test seam. Set it to reproduce a libmpv built without librubberband: mpv then rejects the whole
-/// `af` chain, loudness gain included, which is the failure [`Player::set_pitch`] rolls back from.
-/// A machine that has the filter can't reach that path any other way. Not compiled into the app.
 #[cfg(test)]
-static NO_RUBBERBAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+std::thread_local! {
+    /// Test seam: force a missing filter so [`Player::set_pitch`] exercises chain rollback.
+    /// Thread-local so parallel playback tests keep their real filters. Absent from the app.
+    static NO_RUBBERBAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Count validation players independently of parallel playback tests.
+    static FILTER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn pitch_filter() -> &'static str {
     #[cfg(test)]
-    if NO_RUBBERBAND.load(std::sync::atomic::Ordering::Relaxed) {
+    if NO_RUBBERBAND.get() {
         return "rubberband_this_build_does_not_have";
     }
     "rubberband"
@@ -855,6 +1498,11 @@ fn event_loop(mut ev: EventContext, deck: usize, decks: Arc<Decks>) {
     // the app is playing.
     let live = || decks.active.load(Ordering::SeqCst) == deck;
     let mut duration = 0.0f64;
+    // The previous `time-pos`, to spot repeat-one going back to the top (`loop_wrapped`).
+    let mut last_pos = f64::NAN;
+    // The file playing is a broadcast (#424). mpv's `duration` for one is the DVR window, which
+    // grows a segment at a time, so it is neither a length for the app nor an end to fade at.
+    let mut on_air = false;
     // Playback state is derived from two properties, never polled: mpv answers `mpv_get_property`
     // synchronously on its core lock, so asking it from the app's async event pump can stall that
     // pump exactly when mpv is busiest (a gapless transition opening the next stream) — and a
@@ -875,20 +1523,38 @@ fn event_loop(mut ev: EventContext, deck: usize, decks: Arc<Decks>) {
                         change: PropertyData::Double(p),
                         ..
                     } => {
+                        // The outgoing deck while a manual change's track opens. Its position
+                        // belongs to a track the app has already left, and would land in the new
+                        // one's progress, resume position and play-count threshold.
+                        let leaving = live() && decks.manual_fade_ms.load(Ordering::Acquire) > 0;
                         // Not while paused: mpv reports `time-pos` on a seek too, and a seek
                         // into the last seconds of a paused track must not start the next one.
-                        if live() && !paused && !idle {
+                        if live() && !paused && !idle && !leaving && !on_air {
                             maybe_crossfade(&decks, deck, p, duration);
                         }
-                        Some(PlayerEvent::Position(p))
+                        if live()
+                            && !leaving
+                            && decks.loop_file.load(Ordering::Relaxed)
+                            && loop_wrapped(last_pos, p, duration)
+                        {
+                            let _ = tx.send(PlayerEvent::Looped);
+                        }
+                        last_pos = p;
+                        (!leaving).then_some(PlayerEvent::Position(p))
                     }
                     Event::PropertyChange {
                         name: "duration",
                         change: PropertyData::Double(d),
                         ..
-                    } => {
+                    } if !on_air => {
                         duration = d;
                         Some(PlayerEvent::Duration(d))
+                    }
+                    Event::PropertyChange {
+                        name: "path", change: PropertyData::Str(p), ..
+                    } => {
+                        on_air = decks.live_url.lock().unwrap().as_deref() == Some(p);
+                        None
                     }
                     Event::PropertyChange {
                         name: "metadata/by-key/icy-title",
@@ -938,16 +1604,37 @@ fn event_loop(mut ev: EventContext, deck: usize, decks: Arc<Decks>) {
                     // A cancelled preload gets here too (mpv delivers the event before the
                     // `stop`), which is what the generation check is for.
                     Event::FileLoaded => {
-                        video::file_loaded(&decks, deck);
-                        if !live()
+                        // A new file, so the old one's end is not this one's: a skip from a
+                        // track's last seconds under repeat-one is not a wrap. Looping is a seek
+                        // inside mpv and never loads the file again.
+                        last_pos = f64::NAN;
+                        let preload_due = !live()
                             && decks.preload_armed.load(Ordering::SeqCst)
-                                == decks.preload_gen.load(Ordering::SeqCst)
-                        {
-                            decks.preloaded.store(true, Ordering::Release);
+                                == decks.preload_gen.load(Ordering::SeqCst);
+                        // A manual change is armed: the file the user asked for is open, so the
+                        // overlap starts now. `preloaded` stays unset so `maybe_crossfade`, on
+                        // another thread, cannot start a second fade of the same pair, and
+                        // `video::file_loaded` is skipped because `load_overlapping` already
+                        // recorded this deck's file and the swap adds its picture.
+                        let armed = if preload_due {
+                            decks.manual_fade_ms.load(Ordering::Acquire)
+                        } else {
+                            0
+                        };
+                        if armed > 0 {
+                            start_manual_fade(&decks, deck, armed);
+                        } else {
+                            video::file_loaded(&decks, deck);
+                            if preload_due {
+                                decks.preloaded.store(true, Ordering::Release);
+                            }
                         }
                         None
                     }
                     Event::EndFile(reason) => match reason as i32 {
+                        // A manual change is under way and the app already moved on: advancing
+                        // here would skip the track the user picked.
+                        EOF if live() && decks.manual_fade_ms.load(Ordering::Acquire) > 0 => None,
                         EOF => Some(PlayerEvent::TrackEnded),
                         // STOP/QUIT/REDIRECT are deliberate (loadfile replace, shutdown) — ignore.
                         // ERROR never reaches this arm: libmpv2 surfaces end-file-with-error as
@@ -990,6 +1677,14 @@ fn event_loop(mut ev: EventContext, deck: usize, decks: Arc<Decks>) {
                         tracing::warn!(deck, error = %friendly_error(&e), "outgoing track died mid-fade");
                         continue;
                     }
+                    // A manual change's track died before it was heard. Not a lookahead failure:
+                    // the app has already moved to it, so report it as the failed track it is.
+                    if decks.manual_fade_ms.swap(0, Ordering::AcqRel) > 0 {
+                        tracing::warn!(deck, error = %friendly_error(&e), "manual crossfade track failed");
+                        decks.preloaded.store(false, Ordering::Release);
+                        let _ = tx.send(PlayerEvent::TrackFailed(friendly_error(&e)));
+                        continue;
+                    }
                     // The preload died before anyone heard it. Reporting it would skip the track
                     // that is actually playing; dropping the preload instead means this track
                     // reaches its own end normally and the app loads the next one explicitly
@@ -1018,13 +1713,54 @@ fn event_loop(mut ev: EventContext, deck: usize, decks: Arc<Decks>) {
 /// How often a crossfade retouches both decks' volumes.
 const FADE_STEP: Duration = Duration::from_millis(50);
 
+/// Shorter than this and a manual change is a cut: there is nothing to ramp.
+const MIN_MANUAL_FADE: f64 = 0.2;
+
 /// Properties a fresh deck has to inherit from the one playing. mpv keeps these per instance, so
 /// a preload that skipped them would stream past the user's proxy, without their headers, at 1x,
 /// with no loudness gain and no pitch shift.
 const INHERITED: [&str; 5] = ["user-agent", "http-header-fields", "http-proxy", "speed", "af"];
 
+/// The per-track headers, on `mpv`. A manual change sets them on the deck it is fading into.
+fn set_headers(mpv: &Mpv, headers: &HashMap<String, String>) -> Result<(), Error> {
+    // User-Agent has its own mpv property; everything else joins http-header-fields.
+    if let Some(ua) = headers.get("User-Agent").or_else(|| headers.get("user-agent")) {
+        mpv.set_property("user-agent", ua.as_str())?;
+    }
+    let fields: String = headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    mpv.set_property("http-header-fields", fields.as_str())?;
+    Ok(())
+}
+
+/// [`Player::set_gain`] for a named deck, so a fade can set the incoming track's gain while the
+/// outgoing one keeps its own.
+fn set_deck_gain(decks: &Decks, deck: usize, gain_db: Option<f64>) -> Result<(), Error> {
+    let mut af = decks.af.lock().unwrap();
+    let previous = af.gain[deck];
+    af.gain[deck] = gain_db;
+    if let Err(e) = apply_filters(decks, deck, &af) {
+        af.gain[deck] = previous;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Repeat-one on a deck. mpv keeps `loop-file` per instance, so a deck that takes over after a
+/// fade has to be told; the one fading out keeps what it had.
+fn set_deck_loop_file(mpv: &Mpv, on: bool) -> Result<(), Error> {
+    mpv.set_property("loop-file", if on { "inf" } else { "no" })?;
+    Ok(())
+}
+
 /// Load `url` on the idle deck, paused and silent, ready for [`start_crossfade`] to bring it up.
 fn preload(decks: &Decks, mpv: &Arc<Mpv>, url: &str) -> Result<(), Error> {
+    let mut af = decks.af.lock().unwrap();
+    af.gain[decks.idle_deck()] = af.gain[decks.active.load(Ordering::SeqCst)];
     let src = decks.active_mpv();
     for key in INHERITED {
         if let Ok(v) = src.get_property::<String>(key) {
@@ -1033,6 +1769,8 @@ fn preload(decks: &Decks, mpv: &Arc<Mpv>, url: &str) -> Result<(), Error> {
     }
     mpv.set_property("pause", true)?;
     mpv.set_property("volume", 0.0)?;
+    // A deck keeps `loop-file` from whatever it last carried, so repeat-one is set either way.
+    set_deck_loop_file(mpv, decks.loop_file.load(Ordering::Relaxed))?;
     // Off the audio device until its fade starts (`start_crossfade` puts it back). A paused deck
     // with a file loaded still holds an output stream, so Linux mixers listed this one for the
     // whole track as a second app next to the one playing, with a volume slider of its own that
@@ -1043,12 +1781,14 @@ fn preload(decks: &Decks, mpv: &Arc<Mpv>, url: &str) -> Result<(), Error> {
     // Not `preloaded = true`: that waits for this deck's `FileLoaded` (see the field). Armed
     // before the load, so a `drop_preload` landing during it invalidates this generation.
     decks.preload_armed.store(decks.preload_gen.load(Ordering::SeqCst), Ordering::SeqCst);
-    mpv.command("loadfile", &[&quoted(url), "replace"])?;
+    let args = loadfile_args(url, None, hls_opts(url), loadfile_has_index(mpv));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    mpv.command("loadfile", &refs)?;
     Ok(())
 }
 
 /// The effective fade length when `pos` is close enough to the end of the track to start one,
-/// else `None`.
+/// else `None`. All three arguments are in listening (wall-clock) seconds.
 ///
 /// Two clamps, and both have been wrong at some point. A fade longer than half the track would
 /// begin before the previous one had finished, so a 10 s setting fades a 30 s interlude for 10 s
@@ -1064,6 +1804,26 @@ fn fade_due(setting: f64, pos: f64, duration: f64) -> Option<f64> {
     (left <= fade).then(|| fade.min(left).max(0.0))
 }
 
+/// Whether a position tick is repeat-one wrapping: the previous tick was in the file's last stretch
+/// and this one is back at its start. A seek from the end to the top reads the same, and counting
+/// that as another play is right too.
+fn loop_wrapped(last: f64, pos: f64, duration: f64) -> bool {
+    const EDGE: f64 = 1.5;
+    duration > 2.0 * EDGE && last >= duration - EDGE && pos < EDGE
+}
+
+/// How one overlap came about, beyond the decks themselves.
+#[derive(Clone, Copy)]
+struct Transition {
+    /// Length of the overlap, in listening seconds.
+    fade: f64,
+    /// Send `TrackEnded` when it starts. Only a track that ran out wants that: a manual change has
+    /// already moved the app's queue, so a second one would skip the picked track.
+    advance: bool,
+    /// Linux only: where the incoming track starts, for the switch back from the null output.
+    rewind: f64,
+}
+
 /// Called on every position tick of the active deck. Everything has to line up: crossfading is on,
 /// the next track is already loaded and paused on the other deck, no fade is running, and this
 /// track is not looping (repeat-one never ends, so it must never fade into anything).
@@ -1074,8 +1834,42 @@ fn maybe_crossfade(decks: &Arc<Decks>, deck: usize, pos: f64, duration: f64) {
     {
         return;
     }
-    let Some(fade) = fade_due(decks.crossfade_secs(), pos, duration) else { return };
-    start_crossfade(decks, deck, fade);
+    // mpv positions follow the source clock, whereas the volume worker sleeps in real time.
+    let speed = decks.speed();
+    let Some(fade) = fade_due(decks.crossfade_secs(), pos / speed, duration / speed) else {
+        return;
+    };
+    start_crossfade(decks, deck, Transition { fade, advance: true, rewind: 0.0 });
+}
+
+/// Start the armed overlap, once the deck really holds the file it was armed for. The `path` read
+/// runs off the event thread, as in `video::file_loaded`: a synchronous property read there can
+/// stall the pump mid-transition.
+fn start_manual_fade(decks: &Arc<Decks>, deck: usize, armed: u64) {
+    let Some(mpv) = decks.mpv(deck).cloned() else { return };
+    let wanted = decks.manual_fade_url.lock().unwrap().clone();
+    let decks = decks.clone();
+    let _ = std::thread::Builder::new().name("mpv-manual-fade".into()).spawn(move || {
+        // A `loadfile` the user has since replaced still reports `FileLoaded`. Fading that one in
+        // would play the track they skipped past.
+        if mpv.get_property::<String>("path").ok() != wanted {
+            return;
+        }
+        // Still armed: a newer skip would have re-armed it or dropped it. `start_crossfade` is
+        // what clears it, once `fading` says the swap owns the decks.
+        if decks.manual_fade_ms.load(Ordering::Acquire) != armed {
+            return;
+        }
+        start_crossfade(
+            &decks,
+            decks.active.load(Ordering::SeqCst),
+            Transition {
+                fade: armed as f64 / 1000.0,
+                advance: false,
+                rewind: f64::from_bits(decks.manual_fade_rewind.load(Ordering::Relaxed)),
+            },
+        );
+    });
 }
 
 /// Begin the overlap: swap which deck the app hears, unpause the preloaded one, and ramp both
@@ -1085,33 +1879,63 @@ fn maybe_crossfade(decks: &Arc<Decks>, deck: usize, pos: f64, duration: f64) {
 /// one being heard: the app advances its queue there, so the UI, the media keys and the scrobbler
 /// change over with the audio rather than seconds late. The outgoing deck's real end-of-file is
 /// dropped by [`event_loop`], which by then is no longer the live deck.
-fn start_crossfade(decks: &Arc<Decks>, from: usize, fade: f64) {
+fn start_crossfade(decks: &Arc<Decks>, from: usize, t: Transition) {
     let (Some(out), Some(incoming)) = (decks.mpv(from), decks.mpv(1 - from)) else { return };
     let (out, incoming) = (out.clone(), incoming.clone());
-    // Tempo is per instance and is set on whatever deck was active at the time (`set_speed`, the
-    // tempo dialog), so a track preloaded before the user touched it would come in at 1x.
-    if let Ok(speed) = out.get_property::<String>("speed") {
-        let _ = incoming.set_property("speed", speed.as_str());
-    }
+    let speed = decks.speed();
     decks.preloaded.store(false, Ordering::Release);
     // Read before `fading` goes up, which is what lets a cancel bump it: taken afterwards, a
     // cancel landing in between would be captured as the current value and never noticed.
     let gen = decks.fade_gen.load(Ordering::SeqCst);
-    decks.fading.store(true, Ordering::Release);
-    decks.active.store(1 - from, Ordering::SeqCst);
-    video::deck_swapped(decks);
-    // Back on the real device (see `preload`). mpv reopens the output from where the null one had
-    // prefilled to, 0.2 s into the track, so seek back to the start: a preload never has a
-    // `start=`. Measured on mpv 0.41: without the seek the incoming track lost its first 0.2 s.
-    #[cfg(target_os = "linux")]
-    {
-        if let Err(e) = incoming.set_property("ao", "") {
-            tracing::warn!(error = %e, "crossfade deck refused its audio device, it will be silent");
+    let play = {
+        // Under the lock `enqueue` reads `fading` and the arm under: the arm has to stay up until
+        // `fading` is, or a lookahead can preload over the track this swap is about to play.
+        // `set_loop_file` writes the same property to the same deck under it, so a toggle landing
+        // here is either seen by the read below or lands on the deck that is left playing.
+        // `pause`, `play` and `toggle` take it too, through the unpause below: a pause lands
+        // either before the swap, on the outgoing deck where `play` reads it, or after it, where
+        // it finds the fade running and the incoming deck already unpaused.
+        let _swap = decks.pending.lock().unwrap();
+        decks.manual_fade_ms.store(0, Ordering::Release);
+        // Repeat-one can be switched while the track is still opening, so the deck taking over is
+        // told here, just before it is heard, rather than only when it was loaded.
+        if let Err(e) = set_deck_loop_file(&incoming, decks.loop_file.load(Ordering::Relaxed)) {
+            tracing::warn!(error = %e, "incoming deck refused its loop setting");
         }
-        let _ = incoming.command("seek", &["0", "absolute"]);
+        // A manual change leaves the incoming deck paused when the user paused while it was
+        // opening. Read here, under the lock `play` and `pause` update it under: read earlier, a
+        // play pressed in between was lost and the picked track stayed silent.
+        let paused = !t.advance && decks.manual_fade_paused.swap(false, Ordering::AcqRel);
+        let play = !paused && !out.get_property::<bool>("pause").unwrap_or(false);
+        decks.active.store(1 - from, Ordering::SeqCst);
+        // Last, and a release store: whoever sees `fading` set has already seen the swap. The loop
+        // write above runs an mpv call, and publishing the fade before it left a window where
+        // `is_crossfading()` was true while the old deck was still the live one.
+        decks.fading.store(true, Ordering::Release);
+        video::deck_swapped(decks);
+        // Back on the real device (see `preload`). mpv reopens the output from where the null one
+        // had prefilled to, 0.2 s into the track, so seek back to where it starts: a preload never
+        // has a `start=`, and a manual change may have one. Measured on mpv 0.41: without the
+        // seek the incoming track lost its first 0.2 s.
+        //
+        // `cfg!`, not `#[cfg]`: the rewind target has no other reader on Windows or macOS.
+        if cfg!(target_os = "linux") {
+            // Normally empty (device autodetection). Preserve an explicitly selected output too,
+            // including the timed null output used by headless transition tests.
+            let ao = out.get_property::<String>("ao").unwrap_or_default();
+            if let Err(e) = incoming.set_property("ao", ao.as_str()) {
+                tracing::warn!(error = %e, "crossfade deck refused its audio device, it will be silent");
+            }
+            let _ = incoming.command("seek", &[&t.rewind.to_string(), "absolute"]);
+        }
+        if play {
+            let _ = incoming.set_property("pause", false);
+        }
+        play
+    };
+    if t.advance {
+        let _ = decks.tx.send(PlayerEvent::TrackEnded);
     }
-    let _ = incoming.set_property("pause", false);
-    let _ = decks.tx.send(PlayerEvent::TrackEnded);
     // mpv reported the incoming track's duration when it was *preloaded*, while this deck was
     // still the inactive one, so that event was dropped and nothing repeats it: a property change
     // is only sent when the property changes. Without this the player bar keeps the outgoing
@@ -1120,20 +1944,29 @@ fn start_crossfade(decks: &Arc<Decks>, from: usize, fade: f64) {
     //
     // It also bounds the fade: an overlap longer than half the *incoming* track would still be
     // climbing past that track's own end.
-    let mut fade = fade;
+    let mut fade = t.fade;
     if let Ok(secs) = incoming.get_property::<f64>("duration") {
         if secs.is_finite() && secs > 0.0 {
             let _ = decks.tx.send(PlayerEvent::Duration(secs));
-            fade = fade.min(secs / 2.0);
+            fade = fade.min(secs / speed / 2.0);
         }
+    }
+    if !play {
+        // Nothing is being heard, so there is nothing to ramp: get the old track off the output
+        // and leave the new one paused at full level, where it was loaded.
+        tracing::info!(from, "switching decks to a paused track");
+        if let Some(url) = finish_fade(decks, &out, &incoming, true) {
+            preload_pending(decks, url);
+        }
+        return;
     }
     tracing::info!(from, fade, "crossfading");
     let (ramp, fade_out, fade_in) = (decks.clone(), out.clone(), incoming.clone());
     let spawned = std::thread::Builder::new().name("mpv-crossfade".into()).spawn(move || {
         let (decks, out, incoming) = (ramp, fade_out, fade_in);
-        let steps = ((fade / FADE_STEP.as_secs_f64()).round() as i64).max(1);
+        let started = std::time::Instant::now();
         let mut cancelled = false;
-        for step in 1..=steps {
+        loop {
             std::thread::sleep(FADE_STEP);
             // A pause, a seek or a skip landed. Stop writing volumes: by now one of these decks
             // is holding a track nobody asked for.
@@ -1141,23 +1974,23 @@ fn start_crossfade(decks: &Arc<Decks>, from: usize, fade: f64) {
                 cancelled = true;
                 break;
             }
-            let turn = step as f64 / steps as f64 * std::f64::consts::FRAC_PI_2;
+            // How far along the fade should be by now, read off the clock rather than counted in
+            // steps. A volume write can stall behind the deck's audio thread (400 ms measured,
+            // with rubberband and reverb on), and each stall pushed a counted ramp further past
+            // the outgoing track's own end: it fell silent while the incoming one was still low.
+            let done = ramp_progress(started.elapsed(), fade);
+            let turn = done * std::f64::consts::FRAC_PI_2;
             let vol = decks.volume.load(Ordering::Relaxed);
             let _ = out.set_property("volume", fade_volume(vol, turn.cos()));
             let _ = incoming.set_property("volume", fade_volume(vol, turn.sin()));
+            if done >= 1.0 {
+                break;
+            }
         }
         // A lookahead that arrived mid-fade was held back rather than loaded over the track that
         // was still fading out. Now there is a free deck for it.
         if let Some(url) = finish_fade(&decks, &out, &incoming, cancelled) {
-            // Unless crossfading was switched off while this ran, in which case the next
-            // transition is mpv's own gapless one and a loaded deck would just sit there.
-            if decks.crossfade_ms.load(Ordering::Relaxed) > 0 {
-                if let Some(m) = decks.mpv(decks.idle_deck()).cloned() {
-                    if let Err(e) = preload(&decks, &m, &url) {
-                        tracing::warn!(error = %e, "deferred crossfade preload failed");
-                    }
-                }
-            }
+            preload_pending(&decks, url);
         }
     });
     if let Err(e) = spawned {
@@ -1166,7 +1999,22 @@ fn start_crossfade(decks: &Arc<Decks>, from: usize, fade: f64) {
         // over instead of fading, rather than playing the rest of the song at the silence it was
         // preloaded with.
         tracing::warn!(error = %e, "couldn't spawn the crossfade thread");
-        finish_fade(decks, &out, &incoming, true);
+        if let Some(url) = finish_fade(decks, &out, &incoming, true) {
+            preload_pending(decks, url);
+        }
+    }
+}
+
+/// Load a lookahead held in `pending` onto the deck a finished fade just freed. Skipped when
+/// crossfading was switched off while it ran: the next transition is mpv's own gapless one then.
+fn preload_pending(decks: &Arc<Decks>, url: String) {
+    if decks.crossfade_ms.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(m) = decks.mpv(decks.idle_deck()).cloned() {
+        if let Err(e) = preload(decks, &m, &url) {
+            tracing::warn!(error = %e, "deferred crossfade preload failed");
+        }
     }
 }
 
@@ -1197,6 +2045,16 @@ fn finish_fade(
     pending.take()
 }
 
+/// How far through a `fade` of that many seconds the ramp is once `elapsed` has gone by, from 0 to
+/// 1. A fade with no time left (`fade_due` allows 0) is over at the first step.
+fn ramp_progress(elapsed: Duration, fade: f64) -> f64 {
+    if fade > 0.0 {
+        (elapsed.as_secs_f64() / fade).min(1.0)
+    } else {
+        1.0
+    }
+}
+
 /// mpv `volume` for one side of a crossfade: the user's own level scaled by the amplitude factor
 /// `amp`. mpv's gain is (volume/100)³, so the cube root puts `amp` on the amplitude scale rather
 /// than on the property's. The two sides pass cos and sin of the same quarter turn, which keeps
@@ -1224,13 +2082,23 @@ fn quoted(arg: &str) -> String {
 /// `start` is present; older mpv reads the options as argument 3 (see [`loadfile_has_index`]).
 /// A non-finite or non-positive start is dropped: `start=0` is the default anyway, and a NaN would
 /// poison the load.
-fn loadfile_args(url: &str, start: Option<f64>, has_index: bool) -> Vec<String> {
-    let mut args = vec![quoted(url), "replace".to_owned()];
+fn loadfile_args(
+    url: &str,
+    start: Option<f64>,
+    file_opts: &[&str],
+    has_index: bool,
+) -> Vec<String> {
+    let mut opts: Vec<String> = Vec::new();
     if let Some(pos) = start.filter(|p| p.is_finite() && *p > 0.0) {
+        opts.push(format!("start={pos}"));
+    }
+    opts.extend(file_opts.iter().map(|o| o.to_string()));
+    let mut args = vec![quoted(url), "replace".to_owned()];
+    if !opts.is_empty() {
         if has_index {
             args.push("-1".to_owned());
         }
-        args.push(quoted(&format!("start={pos}")));
+        args.push(quoted(&opts.join(",")));
     }
     args
 }
@@ -1273,38 +2141,151 @@ fn perceptual_to_mpv(percent: i64) -> f64 {
 }
 
 #[cfg(test)]
+mod transition_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::{af_chain, is_ao_init_failed, loadfile_args, perceptual_to_mpv, quoted};
+    fn reverb(preset: u8) -> super::Reverb {
+        if preset == 0 {
+            return super::Reverb::default();
+        }
+        super::Reverb {
+            enabled: true,
+            preset,
+            decay: super::REVERB_DECAYS.get(preset as usize - 1).copied().unwrap_or(1.1),
+            ..super::Reverb::default()
+        }
+    }
+    use super::{
+        af_chain, is_ao_init_failed, loadfile_args, loop_wrapped, perceptual_to_mpv, quoted,
+    };
+
+    #[test]
+    fn repeat_one_wrap_is_end_to_start_only() {
+        assert!(loop_wrapped(199.9, 0.02, 200.0));
+        assert!(!loop_wrapped(f64::NAN, 0.0, 200.0), "the first tick of a file");
+        assert!(!loop_wrapped(120.0, 0.0, 200.0), "a seek back from the middle");
+        assert!(!loop_wrapped(199.9, 30.0, 200.0), "a seek back from the end, not to the top");
+        assert!(!loop_wrapped(199.9, 0.0, 0.0), "no duration yet");
+        assert!(!loop_wrapped(2.0, 0.0, 2.5), "too short to tell the end from the start");
+    }
+
+    #[test]
+    fn afir_normalization_probes_options_in_compatibility_order() {
+        use super::choose_afir_normalization;
+        use libmpv2::{mpv_error, Error};
+        let mut probes = Vec::new();
+        assert_eq!(
+            choose_afir_normalization(|option| {
+                probes.push(option.to_owned());
+                Ok(())
+            })
+            .unwrap(),
+            "irnorm=-1"
+        );
+        assert_eq!(probes, ["irnorm=-1"]);
+
+        probes.clear();
+        assert_eq!(
+            choose_afir_normalization(|option| {
+                probes.push(option.to_owned());
+                if option == "gtype=none" {
+                    Ok(())
+                } else {
+                    Err(Error::Raw(mpv_error::Command))
+                }
+            })
+            .unwrap(),
+            "gtype=none"
+        );
+        assert_eq!(probes, ["irnorm=-1", "gtype=none"]);
+        assert!(choose_afir_normalization(|_| Err(Error::Raw(mpv_error::Command))).is_err());
+    }
 
     #[test]
     fn gain_and_pitch_share_one_chain() {
         // The bug this exists for: either setter clobbering the other's filter.
-        assert_eq!(af_chain(None, 0), "");
-        assert_eq!(af_chain(Some(-3.5), 0), "lavfi=[volume=-3.5dB]");
+        assert_eq!(af_chain(None, 0, 1.0), "");
+        assert_eq!(af_chain(Some(-3.5), 0, 1.0), "lavfi=[volume=-3.5dB]");
         assert_eq!(
-            af_chain(Some(4.0), 0),
+            af_chain(Some(4.0), 0, 1.0),
             "lavfi=[volume=4dB,alimiter=limit=1:level=disabled:latency=1]"
         );
-        assert_eq!(af_chain(None, 12), "rubberband=pitch-scale=2");
-        assert_eq!(af_chain(Some(-6.0), -12), "lavfi=[volume=-6dB],rubberband=pitch-scale=0.5");
+        assert!(af_chain(None, 12, 1.0).ends_with("pitch-scale=2"));
+        let chain = af_chain(Some(-6.0), -12, 1.0);
+        assert!(chain.starts_with("lavfi=[volume=-6dB],"));
+        assert!(chain.ends_with("pitch-scale=0.5"));
         // One semitone up is the twelfth root of two.
-        assert!(af_chain(None, 1).ends_with("1.0594630943592953"));
+        assert!(af_chain(None, 1, 1.0).ends_with("1.0594630943592953"));
+    }
+
+    #[test]
+    fn cold_gain_updates_skip_filter_probes() {
+        use super::{Player, Reverb, FILTER_PROBES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Player::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(p.mpv().get_property::<super::MpvNode>("audio-out-params").is_err());
+        let before = FILTER_PROBES.get();
+        for gain in [Some(-7.7), Some(6.0), None] {
+            p.set_gain(gain).unwrap();
+        }
+        assert_eq!(FILTER_PROBES.get(), before, "gain-only updates started a temporary mpv");
+
+        // Cold effect chains still need validation even though no track is decoded yet.
+        p.set_pitch(1).unwrap();
+        assert_eq!(FILTER_PROBES.get(), before + 1, "Rubber Band was not probed");
+        let reverb = Reverb { enabled: true, wet: 0, ..Reverb::default() };
+        p.set_playback_params(1.0, 0, reverb).unwrap();
+        assert_eq!(FILTER_PROBES.get(), before + 2, "reverb was not probed");
+    }
+
+    #[test]
+    fn reverb_assets_are_reused_and_recreated_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = super::Player::new(dir.path().to_str().unwrap()).unwrap();
+        p.set_playback_params(1.0, 0, reverb(3)).unwrap();
+        let asset = super::reverb_path(&p.decks, 3);
+        let embedded = super::REVERB_PRESETS[2].1;
+        assert!(std::fs::read(&asset).unwrap() == embedded);
+        p.set_playback_params(1.0, 0, reverb(0)).unwrap();
+
+        // Valid extra WAV padding must not trigger a content comparison and rewrite.
+        let mut cached = embedded.to_vec();
+        cached.extend_from_slice(b"JUNK\0\0\0\0");
+        let size = (cached.len() as u32 - 8).to_le_bytes();
+        cached[4..8].copy_from_slice(&size);
+        std::fs::write(&asset, &cached).unwrap();
+        p.set_playback_params(0.8, 0, reverb(3)).unwrap();
+        assert!(std::fs::read(&asset).unwrap() == cached, "existing IR was rewritten");
+        p.set_playback_params(1.0, 0, reverb(0)).unwrap();
+
+        std::fs::remove_file(&asset).unwrap();
+        p.set_playback_params(1.0, 0, reverb(3)).unwrap();
+        assert!(std::fs::read(&asset).unwrap() == embedded, "missing IR was not restored");
+
+        std::fs::remove_file(&asset).unwrap();
+        p.set_gain(Some(-3.0)).unwrap();
+        assert!(std::fs::read(&asset).unwrap() == embedded, "gain update did not restore the IR");
+
+        std::fs::write(&asset, &embedded[..44]).unwrap();
+        p.set_playback_params(0.8, 0, reverb(3)).unwrap();
+        assert!(std::fs::read(&asset).unwrap() == embedded, "truncated IR was not repaired");
     }
 
     /// Everything above is string-building; this drives a real libmpv and reads `af` back out of
     /// it, because the questions that matter ("is the gain still in the chain", "what does mpv keep
     /// when it rejects a chain") are answered by mpv, not by us. Nothing is played, so no audio
-    /// device is opened. One test rather than four: `NO_RUBBERBAND` is process-global and cargo
-    /// runs tests in parallel.
+    /// device is opened. Exercise changes and rollback on the same player instance.
     #[test]
     fn mpv_keeps_the_gain_through_pitch_changes_and_failures() {
         use super::{Error, Player, NO_RUBBERBAND};
-        use std::sync::atomic::Ordering;
 
         let dir = std::env::temp_dir().join("limusic-af-test");
         std::fs::create_dir_all(&dir).unwrap();
         let p = Player::new(dir.to_str().unwrap()).expect("libmpv");
         let af = || p.mpv().get_property::<String>("af").unwrap();
+        assert_eq!(p.decks.speed(), 1.0);
 
         // `stream-lavf-o` is the one option here mpv could reject outright (it isn't a plain
         // flag), and `new` is infallible-by-expect at the call site, so a rejection would be a
@@ -1401,12 +2382,12 @@ mod tests {
         // 3. A libmpv without librubberband. mpv rejects the chain wholesale, so this is also the
         // case where loudness normalization could silently disappear.
         let before = af();
-        NO_RUBBERBAND.store(true, Ordering::Relaxed);
+        NO_RUBBERBAND.set(true);
         let err = p.set_pitch(3).unwrap_err();
-        NO_RUBBERBAND.store(false, Ordering::Relaxed);
+        NO_RUBBERBAND.set(false);
         // The user is told, in words. mpv's own answer is `Raw(-9)`, which says nothing.
         assert!(matches!(err, Error::NoPitchFilter), "rejection must surface: {err}");
-        assert_eq!(err.to_string(), "Pitch shifting isn't available in this build");
+        assert_eq!(err.to_string(), "Tempo and pitch adjustment aren't available in this build");
         // mpv never applied the bad chain, and the rollback re-applied the good one either way.
         assert_eq!(af(), before, "a rejected pitch changed the live chain");
         assert!(af().contains("volume=-2.5dB"), "normalization lost: {}", af());
@@ -1417,9 +2398,359 @@ mod tests {
         assert!(after.contains("volume=-4dB"), "retune after a rejection failed: {after}");
         assert!(!after.contains("rubberband"), "stored pitch survived the rollback: {after}");
 
+        // A refused tempo update must leave the live settings and filter chain intact.
+        let before = af();
+        NO_RUBBERBAND.set(true);
+        let err = p.set_speed(0.8).unwrap_err();
+        NO_RUBBERBAND.set(false);
+        assert!(matches!(err, Error::NoPitchFilter));
+        assert_eq!(p.playback_params(), (1.0, 0, reverb(0)));
+        assert_eq!(p.decks.speed(), 1.0, "rejected tempo changed crossfade timing");
+        assert_eq!(p.mpv().get_property::<f64>("speed").unwrap(), 1.0);
+        assert_eq!(af(), before, "rejected tempo changed the live chain");
+
         // 4. A boosted track: mpv (and its ffmpeg) must accept the limiter, or the gain is lost.
         p.set_gain(Some(6.0)).unwrap();
         assert!(af().contains("alimiter"), "boost went in without its limiter: {}", af());
+
+        // Reverb joins the same chain; retuning a track must preserve both session effects.
+        p.set_playback_params(0.8, -3, reverb(3)).unwrap();
+        assert_eq!(p.decks.speed(), 0.8);
+        p.set_gain(Some(-3.0)).unwrap();
+        assert!(
+            af().contains("afir") && af().contains("rubberband") && af().contains("volume=-3dB")
+        );
+        let before = af();
+        NO_RUBBERBAND.set(true);
+        let rejected = p.set_playback_params(1.2, 4, reverb(5));
+        NO_RUBBERBAND.set(false);
+        assert!(rejected.is_err());
+        assert_eq!(p.playback_params(), (0.8, -3, reverb(3)));
+        assert_eq!(p.decks.speed(), 0.8, "rejected effects changed crossfade timing");
+        assert_eq!(af(), before, "a refused effect changed the existing chain");
+        assert_eq!(p.mpv().get_property::<f64>("speed").unwrap(), 0.8);
+        for bad in [f64::NAN, f64::INFINITY, 0.0, 0.49, 3.0] {
+            assert!(p.set_playback_params(bad, 0, reverb(0)).is_err());
+        }
+        p.set_playback_params(0.5, 0, reverb(0)).unwrap();
+        assert_eq!(p.playback_params().0, 0.5);
+        p.set_playback_params(0.8, -3, reverb(3)).unwrap();
+        assert!(p.set_playback_params(1.0, 13, reverb(0)).is_err());
+        assert!(p.set_playback_params(1.0, 0, reverb(7)).is_err());
+        for bad in [
+            super::Reverb { preset: 0, ..reverb(3) },
+            super::Reverb { dry: 101, ..reverb(3) },
+            super::Reverb { wet: 101, ..reverb(3) },
+            super::Reverb { decay: f64::NAN, ..reverb(3) },
+            super::Reverb { decay: 0.0, ..reverb(3) },
+            super::Reverb { decay: 10.1, ..reverb(3) },
+            super::Reverb { pre_delay: 201, ..reverb(3) },
+            super::Reverb { damping: 499, ..reverb(3) },
+            super::Reverb { damping: 20001, ..reverb(3) },
+            super::Reverb { reflections: 101, ..reverb(3) },
+        ] {
+            assert!(p.set_playback_params(1.0, 0, bad).is_err());
+            assert_eq!(p.playback_params(), (0.8, -3, reverb(3)));
+        }
+        p.set_playback_params(1.0, 0, reverb(0)).unwrap();
+        assert!(!af().contains("afir") && !af().contains("rubberband"));
+    }
+
+    #[test]
+    fn reverb_playback_clock_survives_seeks_and_live_controls() {
+        use super::Player;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join("limusic-reverb-clock-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("tone.wav");
+        // A seekable stereo/48 kHz fixture; the lavfi source demuxer cannot seek.
+        let size = 60_u32 * 48000 * 4;
+        let mut wav = Vec::with_capacity(size as usize + 44);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(size + 36).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend_from_slice(&48000_u32.to_le_bytes());
+        wav.extend_from_slice(&192000_u32.to_le_bytes());
+        wav.extend_from_slice(b"\x04\0\x10\0data");
+        wav.extend_from_slice(&size.to_le_bytes());
+        for i in 0..60 * 48000 {
+            let sample =
+                (2000.0 * (i as f64 * 440.0 * std::f64::consts::TAU / 48000.0).sin()) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&track, wav).unwrap();
+        let p = Player::new(dir.to_str().unwrap()).unwrap();
+        p.mpv().set_property("ao", "null").unwrap();
+        p.mpv().set_property("ao-null-untimed", false).unwrap();
+        p.set_playback_params(0.8, -1, reverb(3)).unwrap();
+        p.load(track.to_str().unwrap(), &Default::default(), None, None, false).unwrap();
+        p.play().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.mpv().get_property::<f64>("time-pos").unwrap_or(0.0) < 0.1 {
+            assert!(Instant::now() < deadline, "playback never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Cover a slow-tempo seek, then a live tempo/pitch change with reverb still active.
+        for (speed, pitch, room, seek) in
+            [(0.8, -1, reverb(3), Some(10.0)), (1.2, 0, reverb(3), None)]
+        {
+            p.set_playback_params(speed, pitch, room).unwrap();
+            if let Some(position) = seek {
+                p.seek(position).unwrap();
+            }
+            // Settle the output buffer before measuring over two seconds, not a single chunk.
+            std::thread::sleep(Duration::from_secs(1));
+            let start = p.mpv().get_property::<f64>("time-pos").unwrap();
+            if let Some(position) = seek {
+                assert!((start - position - speed).abs() < 0.3, "seek landed at {start}");
+            }
+            // The slope through a hundred reads, not the two at either end: one read can be off by
+            // a whole output chunk, and on a loaded CI runner two of them put a correct 1.2x at
+            // 1.25.
+            let wall = Instant::now();
+            let reads: Vec<(f64, f64)> = (0..100)
+                .map(|_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let pos = p.mpv().get_property::<f64>("time-pos").unwrap();
+                    (wall.elapsed().as_secs_f64(), pos)
+                })
+                .collect();
+            let n = reads.len() as f64;
+            let (mt, mp) = reads.iter().fold((0.0, 0.0), |(t, q), (a, b)| (t + a / n, q + b / n));
+            let rate = reads.iter().map(|(t, q)| (t - mt) * (q - mp)).sum::<f64>()
+                / reads.iter().map(|(t, _)| (t - mt) * (t - mt)).sum::<f64>();
+            eprintln!("tempo {speed}, pitch {pitch}, room {room:?}: clock rate {rate:.4}");
+            assert!((rate - speed).abs() < 0.05, "wrong playback rate {rate}, expected {speed}");
+            assert_eq!(p.mpv().get_property::<f64>("speed").unwrap(), speed);
+        }
+        p.mpv().command("stop", &[]).unwrap();
+    }
+
+    #[test]
+    fn reverb_renders_a_tail_and_updates_both_decks() {
+        use super::Player;
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        // Logged mpv errors do not become PlayerEvent failures; capture this regression explicitly.
+        use tracing_subscriber::fmt::MakeWriter;
+        static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(|| LOG.make_writer())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        // Exercise BOTH escaping levels and mpv's byte-length quoting, including non-ASCII.
+        let dir = std::env::temp_dir().join("limusic-reverb é ' [room],; test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Player::new(dir.to_str().unwrap()).unwrap();
+        p.mpv().set_property("ao", "pcm").unwrap();
+        p.mpv().set_property("ao-pcm-waveheader", false).unwrap();
+        p.mpv().set_property("audio-format", "s16").unwrap();
+        p.mpv().set_property("audio-samplerate", 48000_i64).unwrap();
+        p.mpv().set_property("audio-channels", "stereo").unwrap();
+        p.mpv().set_property("gapless-audio", "no").unwrap();
+        p.mpv().set_property("keep-open", true).unwrap();
+        let mut render_index = 0;
+        let tempo = std::cell::Cell::new(1.0);
+        let padding = std::cell::Cell::new(4.0);
+        let mut render = |controls: super::Reverb| {
+            let output = dir.join(format!("render-{render_index}.pcm"));
+            render_index += 1;
+            p.mpv().set_property("ao-pcm-file", output.to_str().unwrap()).unwrap();
+            p.set_playback_params(tempo.get(), 0, controls).unwrap();
+            // Seeded broadband audio followed by silence checks actual level AND decay.
+            p.pause().unwrap();
+            p.load(
+                &format!(
+                    "av://lavfi:anoisesrc=color=pink:amplitude=0.05:seed=42:d=0.4,apad=pad_dur={}",
+                    padding.get()
+                ),
+                &HashMap::new(),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            p.play().unwrap(); // keep-open pauses at EOF; every render starts playing.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !p.mpv().get_property::<bool>("eof-reached").unwrap_or(false) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{controls:?} never reached EOF (position={:?}, idle={:?})",
+                    p.mpv().get_property::<f64>("time-pos"),
+                    p.mpv().get_property::<bool>("idle-active")
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            p.mpv().command("stop", &[]).unwrap();
+            while p.mpv().get_property::<String>("path").is_ok() {
+                assert!(Instant::now() < deadline, "render did not close");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let bytes = std::fs::read(&output).unwrap();
+            let samples: Vec<i16> =
+                bytes.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+            assert!(
+                samples.len() >= (48000.0 * 4.0 / tempo.get()) as usize,
+                "render produced too little audio"
+            );
+            assert!(samples.iter().all(|s| s.unsigned_abs() < 32767), "render clipped");
+            samples
+        };
+        let rms = |samples: &[i16], start: f64, end: f64| {
+            let window = &samples[(start * 48000.0) as usize * 2..(end * 48000.0) as usize * 2];
+            (window.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / window.len() as f64).sqrt()
+        };
+        let dry = render(reverb(0));
+        let mut late = Vec::new();
+        for preset in 1..=6 {
+            let samples = render(reverb(preset));
+            let ratio = rms(&samples, 0.1, 0.4) / rms(&dry, 0.1, 0.4);
+            assert!(ratio >= 0.95, "preset {preset} changed song level: {ratio}");
+            let tail = rms(&samples, 0.45, 0.6);
+            assert!(tail > 1.0, "preset {preset} has no tail: {tail}");
+            late.push(rms(&samples, 1.0, 1.3));
+            eprintln!(
+                "preset {preset}: song RMS ratio={ratio:.3}, tail={tail:.1}, late={:.1}",
+                late.last().unwrap()
+            );
+        }
+        assert!(late[4] > late[0] * 10.0, "large hall must linger longer than small room");
+
+        // Controls must change their own signal path, without requiring a listening judgment.
+        let half_dry = render(super::Reverb { dry: 50, wet: 0, ..reverb(3) });
+        assert!((rms(&half_dry, 0.1, 0.4) / rms(&dry, 0.1, 0.4) - 0.5).abs() < 0.01);
+        let muted = render(super::Reverb { dry: 0, wet: 0, ..reverb(3) });
+        assert!(muted.iter().all(|s| *s == 0), "zero dry/wet must mute both paths");
+        let wet_controls = super::Reverb { dry: 0, wet: 100, ..reverb(3) };
+        let wet = render(wet_controls);
+        assert!(rms(&wet, 0.01, 0.05) > 1.0, "wet-only output lost its reflections");
+        let delayed = render(super::Reverb { pre_delay: 100, ..wet_controls });
+        assert_eq!(rms(&delayed, 0.0, 0.1), 0.0, "pre-delay must delay only the wet path");
+        assert!(rms(&delayed, 0.11, 0.15) > 1.0);
+        let no_reflections = render(super::Reverb { reflections: 0, ..wet_controls });
+        assert_eq!(
+            rms(&no_reflections, 0.0, 0.07),
+            0.0,
+            "early reflection control did not silence the early IR"
+        );
+        assert!(rms(&no_reflections, 0.45, 0.6) > 1.0, "early control removed the late tail");
+        let short = render(super::Reverb { decay: 0.3, ..wet_controls });
+        let long = render(super::Reverb { decay: 3.0, ..wet_controls });
+        assert!(
+            rms(&long, 1.0, 1.3) > rms(&short, 1.0, 1.3) + 1.0,
+            "decay did not extend the tail"
+        );
+        let dark = render(super::Reverb { damping: 500, ..wet_controls });
+        let bright = render(super::Reverb { damping: 20000, ..wet_controls });
+        let high_energy = |samples: &[i16]| {
+            samples[9600..38400]
+                .windows(3)
+                .map(|s| (f64::from(s[2]) - f64::from(s[0])).powi(2))
+                .sum::<f64>()
+        };
+        assert!(
+            high_energy(&dark) < high_energy(&bright) * 0.5,
+            "damping did not reduce high frequencies"
+        );
+
+        // Reverb follows stretching: its envelope and pre-delay use listening seconds.
+        let tail_drop = |samples: &[i16], end: f64| {
+            20.0 * (rms(samples, end + 0.6, end + 0.75) / rms(samples, end + 0.1, end + 0.25))
+                .log10()
+        };
+        let reference_drop = tail_drop(&wet, 0.4);
+        for speed in [0.5, 0.8, 1.2, 2.0] {
+            tempo.set(speed);
+            let samples = render(wet_controls);
+            let duration = samples.len() as f64 / 48000.0 / 2.0;
+            // Rubber Band rounds its real-time EOF flush to processing blocks:
+            // https://breakfastquay.com/rubberband/integration.html
+            // Ubuntu 24.04 renders 2.246667 s at 2x: 46.667 ms extra output (93.333 ms
+            // in source time). Only that upper bound grows; other speeds and truncation
+            // retain the original 80 ms source-time limit. The isolated stage comparison
+            // checks that reverb and the speed adapter add no samples of their own.
+            let error = duration * speed - 4.4;
+            let max_extra = if speed == 2.0 { 0.10 } else { 0.08 };
+            assert!(error > -0.08 && error < max_extra, "tempo {speed}: wrong duration {duration}");
+            if speed == 2.0 {
+                // A fixed EOF allowance must not hide an incorrect stretching rate.
+                // Extra source silence should add exactly its scaled duration, apart
+                // from block rounding, even if the graph has a fixed buffered tail.
+                padding.set(8.0);
+                let longer = render(wet_controls);
+                padding.set(4.0);
+                let added = (longer.len() as f64 - samples.len() as f64) / 48000.0 / 2.0;
+                assert!(
+                    (added - 4.0 / speed).abs() < 0.04,
+                    "tempo {speed}: added duration {added}"
+                );
+            }
+            let drop = tail_drop(&samples, 0.4 / speed);
+            eprintln!("tempo {speed}: tail drop {drop:.2} dB, reference {reference_drop:.2} dB");
+            assert!((drop - reference_drop).abs() < 5.0, "tempo {speed} changed room decay");
+            let delayed = render(super::Reverb { pre_delay: 100, ..wet_controls });
+            let added = (delayed.len() as f64 - samples.len() as f64) / 48000.0 / 2.0;
+            assert!((added - 0.1).abs() < 0.01, "tempo {speed} changed pre-delay: {added}");
+        }
+        tempo.set(1.0);
+
+        let other = p.idle_mpv().unwrap();
+        other.set_property("ao", "null").unwrap();
+        super::preload(&p.decks, &other, "av://lavfi:sine=f=440:d=3").unwrap();
+        // During an overlap, the outgoing and incoming tracks keep their own normalization.
+        p.set_gain(Some(-6.0)).unwrap();
+        p.decks.active.store(1, std::sync::atomic::Ordering::SeqCst);
+        p.set_gain(Some(-2.5)).unwrap();
+        p.set_playback_params(0.8, -1, reverb(2)).unwrap();
+        for deck in 0..2 {
+            let m = p.decks.mpv(deck).unwrap();
+            let chain = m.get_property::<String>("af").unwrap();
+            assert!(chain.contains("afir"));
+            assert!(chain.contains("rubberband"));
+            assert!(chain.contains(if deck == 0 { "volume=-6dB" } else { "volume=-2.5dB" }));
+            assert_eq!(m.get_property::<f64>("speed").unwrap(), 0.8);
+        }
+        p.set_pitch(0).unwrap();
+        p.set_speed(1.2).unwrap();
+        for deck in 0..2 {
+            let m = p.decks.mpv(deck).unwrap();
+            let chain = m.get_property::<String>("af").unwrap();
+            assert!(chain.contains("afir") && chain.contains("rubberband"));
+            assert!(chain.contains(if deck == 0 { "volume=-6dB" } else { "volume=-2.5dB" }));
+            assert_eq!(m.get_property::<f64>("speed").unwrap(), 1.2);
+        }
+        p.set_speed(1.0).unwrap();
+        for deck in 0..2 {
+            let chain = p.decks.mpv(deck).unwrap().get_property::<String>("af").unwrap();
+            assert!(chain.contains("afir"));
+            assert!(!chain.contains("rubberband") && !chain.contains("scaletempo"));
+        }
+        p.set_playback_params(1.0, 0, reverb(0)).unwrap();
+        for deck in 0..2 {
+            assert!(!p
+                .decks
+                .mpv(deck)
+                .unwrap()
+                .get_property::<String>("af")
+                .unwrap()
+                .contains("afir"));
+        }
+
+        // An unwritable asset must not change the controls or poison the next filter update.
+        let asset = super::reverb_path(&p.decks, 3);
+        std::fs::remove_file(&asset).unwrap();
+        std::fs::create_dir(&asset).unwrap();
+        assert!(p.set_playback_params(0.8, 0, reverb(3)).is_err());
+        assert_eq!(p.playback_params(), (1.0, 0, reverb(0)));
+        std::fs::remove_dir(&asset).unwrap();
+        p.set_playback_params(1.0, 0, reverb(3)).unwrap();
+        let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("speed changing filters before libavfilter"), "{log}");
+        assert!(!log.contains("Channel layout is not set"), "{log}");
     }
 
     /// Issue #306: loading over a paused track must not return while that track is still loaded,
@@ -1439,7 +2770,7 @@ mod tests {
         let path = || p.mpv().get_property::<String>("path").ok();
         let old = "av://lavfi:sine=f=440:d=30";
 
-        p.load(old, &HashMap::new(), None, None).unwrap();
+        p.load(old, &HashMap::new(), None, None, false).unwrap();
         p.play().unwrap();
         let t = Instant::now();
         while path().as_deref() != Some(old) && t.elapsed() < Duration::from_secs(5) {
@@ -1449,9 +2780,10 @@ mod tests {
         p.pause().unwrap();
 
         for _ in 0..10 {
-            p.load("av://lavfi:sine=f=1000:d=30", &HashMap::new(), Some(-3.0), None).unwrap();
+            p.load("av://lavfi:sine=f=1000:d=30", &HashMap::new(), Some(-3.0), None, false)
+                .unwrap();
             assert_ne!(path().as_deref(), Some(old), "load returned with the paused track loaded");
-            p.load(old, &HashMap::new(), None, None).unwrap();
+            p.load(old, &HashMap::new(), None, None, false).unwrap();
             let t = Instant::now();
             while path().as_deref() != Some(old) && t.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1462,12 +2794,12 @@ mod tests {
     #[test]
     fn loadfile_start_is_a_file_local_option() {
         // No start: the plain 2-argument loadfile, unchanged.
-        assert_eq!(loadfile_args("u", None, true), vec!["\"u\"", "replace"]);
+        assert_eq!(loadfile_args("u", None, &[], true), vec!["\"u\"", "replace"]);
         // Anything at or below 0 is the default position, so it is not worth the option, and a
         // NaN or infinity must never reach mpv.
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                loadfile_args("u", Some(bad), true),
+                loadfile_args("u", Some(bad), &[], true),
                 vec!["\"u\"", "replace"],
                 "start={bad}"
             );
@@ -1475,18 +2807,49 @@ mod tests {
         // On mpv 0.38+ the `index` positional has to be present for `options` to be read, and
         // before 0.38 it doesn't exist (issue #384).
         assert_eq!(
-            loadfile_args("u", Some(605.0), true),
+            loadfile_args("u", Some(605.0), &[], true),
             vec!["\"u\"", "replace", "-1", "\"start=605\""]
         );
         assert_eq!(
-            loadfile_args("u", Some(605.0), false),
+            loadfile_args("u", Some(605.0), &[], false),
             vec!["\"u\"", "replace", "\"start=605\""]
         );
         // Fractional resume positions are what `state::pending_seek` actually carries.
         assert_eq!(
-            loadfile_args("u", Some(8.6155624669999), true),
+            loadfile_args("u", Some(8.6155624669999), &[], true),
             vec!["\"u\"", "replace", "-1", "\"start=8.6155624669999\""]
         );
+        // Per-file options ride in the same string, with or without a start.
+        assert_eq!(
+            loadfile_args("u", Some(60.5), &["demuxer-lavf-probe-info=no"], true),
+            vec!["\"u\"", "replace", "-1", "\"start=60.5,demuxer-lavf-probe-info=no\""]
+        );
+        assert_eq!(
+            loadfile_args("u", None, &["demuxer-lavf-probe-info=no"], false),
+            vec!["\"u\"", "replace", "\"demuxer-lavf-probe-info=no\""]
+        );
+    }
+
+    /// A playlist brings its own options to a load (#802); a file brings none and keeps the deck's.
+    #[test]
+    fn a_playlist_brings_its_options_a_file_none() {
+        let hls = "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/playlist/index.m3u8";
+        assert!(super::is_hls(hls));
+        assert!(super::is_hls("https://x/live/index.m3u8?a=1"));
+        assert!(!super::is_hls(
+            "https://rr1---sn-x.googlevideo.com/videoplayback?mime=audio%2Fwebm&a=.m3u8"
+        ));
+        assert!(!super::is_hls("http://127.0.0.1:4000/token/a/dQw4w9WgXcQ"));
+        assert!(!super::is_hls("/music/a.flac"));
+        assert_eq!(
+            loadfile_args(hls, Some(30.0), super::hls_opts(hls), true)[1..],
+            ["replace", "-1", "\"start=30,stream-lavf-o=,demuxer-lavf-o=http_persistent=0\""]
+        );
+        assert_eq!(
+            loadfile_args(hls, None, super::hls_opts(hls), false)[1..],
+            ["replace", "\"stream-lavf-o=,demuxer-lavf-o=http_persistent=0\""]
+        );
+        assert_eq!(loadfile_args("u", None, super::hls_opts("u"), true), ["\"u\"", "replace"]);
     }
 
     #[test]
@@ -1504,7 +2867,7 @@ mod tests {
     /// while it runs. Both are pure, and both have a failure mode you can hear.
     #[test]
     fn crossfade_timing_and_equal_power() {
-        use super::{fade_due, fade_volume};
+        use super::{fade_due, fade_volume, ramp_progress};
 
         // A 5 s fade on a 3 minute track starts with 5 s to go, not before.
         assert_eq!(fade_due(5.0, 174.9, 180.0), None);
@@ -1531,6 +2894,14 @@ mod tests {
         assert_eq!(fade_due(5.0, f64::NAN, 180.0), None);
         assert_eq!(fade_due(5.0, 10.0, f64::INFINITY), None);
 
+        // The ramp goes by the clock: a step that comes late lands where the fade should be by
+        // then, and the fade is over when its time is, however many steps it took to get there.
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(ramp_progress(ms(750), 1.5), 0.5);
+        assert_eq!(ramp_progress(ms(1500), 1.5), 1.0);
+        assert_eq!(ramp_progress(ms(1950), 1.5), 1.0, "a stall must not overshoot");
+        assert_eq!(ramp_progress(ms(50), 0.0), 1.0, "nothing left to fade is a cut");
+
         // Equal power: the two sides sum to the same power all the way through, so the middle of
         // an overlap is as loud as either end. (A linear-in-dB fade dips ~21 dB there.)
         let power = |t: f64| {
@@ -1545,6 +2916,40 @@ mod tests {
         // It scales the user's own volume rather than jumping to full.
         assert_eq!(fade_volume(40, 1.0), perceptual_to_mpv(40));
         assert_eq!(fade_volume(40, 0.0), 0.0);
+    }
+
+    #[test]
+    fn crossfade_does_not_wait_for_effect_updates() {
+        use super::{maybe_crossfade, Ordering, Player};
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Player::new(dir.path().to_str().unwrap()).unwrap();
+        p.mpv().set_property("ao", "null").unwrap();
+        let incoming = p.idle_mpv().unwrap();
+        incoming.set_property("ao", "null").unwrap();
+        p.set_speed(0.8).unwrap();
+        p.set_crossfade(Some(1.5));
+        // An effects update may have reached the incoming deck before it commits its tempo.
+        incoming.set_property("speed", 1.2).unwrap();
+        for (position, active) in [(0.0, 0), (9.0, 1)] {
+            p.decks.preloaded.store(true, Ordering::Release);
+            let effects = p.decks.af.lock().unwrap();
+            let decks = p.decks.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                maybe_crossfade(&decks, 0, position, 10.0);
+                tx.send(()).unwrap();
+            });
+            let finished = rx.recv_timeout(std::time::Duration::from_secs(1));
+            // Release before joining so a regression fails instead of hanging the test suite.
+            drop(effects);
+            worker.join().unwrap();
+            assert!(finished.is_ok(), "crossfade blocked on effects at position {position}");
+            assert_eq!(p.decks.active.load(Ordering::SeqCst), active);
+            assert_eq!(incoming.get_property::<f64>("speed").unwrap(), 1.2);
+        }
+        p.stop().unwrap();
     }
 
     #[test]
@@ -1606,7 +3011,7 @@ mod tests {
             panic!("timed out, saw {seen:?}");
         };
 
-        p.load("av://lavfi:sine=duration=0.3", &Default::default(), None, None).unwrap();
+        p.load("av://lavfi:sine=duration=0.3", &Default::default(), None, None, false).unwrap();
         let _ = p.play();
         // Through the end of the file and mpv going idle, which is the `Playing(false)` that used
         // to be broadcast as a pause.
@@ -1630,15 +3035,64 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = Player::new(dir.to_str().unwrap()).expect("libmpv");
         p.mpv().set_property("ao", "null").unwrap();
-        p.load("av://lavfi:sine=duration=5", &Default::default(), None, Some(2.0)).unwrap();
+        // time-pos can precede mpv's initial start seek. Pausing makes this wait meaningful:
+        // an ignored start option cannot accidentally pass by playing from zero to two seconds.
+        p.mpv().set_property("pause", true).unwrap();
+        p.load("av://lavfi:sine=duration=5", &Default::default(), None, Some(2.0), false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let pos = loop {
             if let Ok(pos) = p.mpv().get_property::<f64>("time-pos") {
-                break pos;
+                if (1.9..3.0).contains(&pos) {
+                    break pos;
+                }
             }
             assert!(Instant::now() < deadline, "file never loaded");
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!((1.9..3.0).contains(&pos), "started at {pos}");
+    }
+
+    /// A broadcast ignores a start position and every seek, whoever sends them (#424), and the next
+    /// ordinary file honours both again: the guard follows `path`, not a flag the live load left.
+    #[test]
+    fn a_live_file_ignores_start_and_seeks_the_next_one_does_not() {
+        use super::Player;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join("limusic-live-seek-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Player::new(dir.to_str().unwrap()).expect("libmpv");
+        p.mpv().set_property("ao", "null").unwrap();
+        p.mpv().set_property("pause", true).unwrap();
+        let pos_after_seek = |url: &str, live: bool| {
+            p.load(url, &Default::default(), None, Some(10.0), live).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while p.mpv().get_property::<f64>("time-pos").is_err() {
+                assert!(Instant::now() < deadline, "file never loaded");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            p.seek(20.0).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            p.mpv().get_property::<f64>("time-pos").unwrap()
+        };
+        let live = pos_after_seek("av://lavfi:sine=f=440:d=30", true);
+        assert!(live < 1.0, "a live file got to {live}");
+        let file = pos_after_seek("av://lavfi:sine=f=880:d=30", false);
+        assert!(file > 19.0, "an ordinary file after it stayed at {file}");
+    }
+
+    /// The app primes the lookahead again only when crossfading turns on or off (#694), so a
+    /// new length must not report a flip, and anything under a second counts as off.
+    #[test]
+    fn set_crossfade_reports_only_an_on_off_flip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = super::Player::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(p.set_crossfade(Some(5.0)), "off to 5 s");
+        assert!(!p.set_crossfade(Some(7.0)), "5 s to 7 s");
+        assert!(p.set_crossfade(None), "7 s to off");
+        assert!(!p.set_crossfade(None), "off to off");
+        assert!(!p.set_crossfade(Some(0.5)), "0.5 s is off");
+        assert!(p.set_crossfade(Some(3.0)), "off to 3 s");
+        assert!(p.set_crossfade(Some(0.5)), "3 s to 0.5 s turns it off");
     }
 }

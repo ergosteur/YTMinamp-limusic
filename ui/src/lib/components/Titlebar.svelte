@@ -21,12 +21,12 @@
 		MinimizeScreenIcon,
 		CameraVideoIcon,
 		CheckmarkCircle01Icon,
-		Loading03Icon,
 		HotspotOfflineIcon,
 		UserGroup02Icon,
 		Link04Icon,
 		Settings02Icon
 	} from '@hugeicons/core-free-icons';
+	import LimusicLoader from './LimusicLoader.svelte';
 	import LastFmIcon from './LastFmIcon.svelte';
 	import DiscordIcon from './DiscordIcon.svelte';
 	import AccountMenu from './AccountMenu.svelte';
@@ -35,6 +35,7 @@
 	import { openMiniPlayer, openWinamp, playback, prefs, refreshView, toast, ui } from '$lib/player.svelte';
 	import { win } from '$lib/win.svelte';
 	import { APP_NAME } from '$lib/skin/brand.js';
+	import { zoom } from '$lib/zoom.svelte';
 	import { lt } from '$lib/lt.svelte';
 	import { anchorMenu, fitMenu, NO_ANCHOR } from '$lib/menu';
 	import { t } from '$lib/i18n.svelte';
@@ -123,6 +124,11 @@
 				? t('integrations.lastfm_scrobbling_as', { user: username ?? '' })
 				: t('integrations.lastfm_scrobble_to')
 	);
+
+	/** The macOS traffic lights are native, so they keep their size when the webview zooms and the
+	 *  bar does not: the clearance has to stay the same on screen, not in CSS pixels. 70px clears
+	 *  them at 100%, so divide by the zoom to keep that clearance at every level (#778). */
+	const overlayInset = $derived(win.chrome === 'overlay' ? 70 / zoom.level : 0);
 </script>
 
 <!-- `relative` makes this a stacking context, so the account/window dropdowns inside it are capped
@@ -136,8 +142,9 @@
 	data-tauri-drag-region
 	class="pointer-events-auto relative {ui.theaterOpen ? 'z-0' : 'z-50'} flex h-9 shrink-0 select-none items-center justify-between border-b border-border/60 bg-background"
 >
+	<!-- Centred on the window, so below about 800px the icons on the right run into it (#688). -->
 	<span
-		class="pointer-events-none absolute inset-x-0 text-center text-xs font-medium tracking-wide text-muted-foreground"
+		class="pointer-events-none absolute inset-x-0 hidden text-center text-xs font-medium tracking-wide text-muted-foreground min-[50rem]:block"
 	>
 		{APP_NAME}
 	</span>
@@ -145,10 +152,12 @@
 	<!-- macOS overlay style floats the traffic lights over the top-left of the webview, so the row
 	     starts clear of them. `trafficLightPosition` in tauri.macos.conf.json centres them in this
 	     36px bar and insets them 14px (#189); they end near 68px, so 70px plus the logo's margin
-	     leaves about as much space after them as before them. Its `y` is not a top margin: tao
-	     sizes the titlebar to the 16px button plus `y` and the buttons keep their offset from its
-	     bottom, so their centre lands at y + 2 (y: 10 moved them up 2px on a real Mac). -->
-	<div class="flex h-full items-center {win.chrome === 'overlay' ? 'pl-[70px]' : ''}">
+	     leaves about as much space after them as before them. That 70px is an on-screen
+	     measurement: the lights are native and do not zoom with the webview, so it is divided by
+	     the zoom level to stay 70px on screen at every level (#778). Its `y` is not a top margin:
+	     tao sizes the titlebar to the 16px button plus `y` and the buttons keep their offset from
+	     its bottom, so their centre lands at y + 2 (y: 10 moved them up 2px on a real Mac). -->
+	<div class="flex h-full items-center" style="padding-left:{overlayInset}px">
 		<!-- pointer-events-none: the logo is decoration; clicks on it should drag the window. -->
 		<img src={appIcon.src} alt="" class="pointer-events-none ml-3 mr-1 h-4 w-4" />
 		<!-- Bigger and heavier than the icons on the right: these are navigation, and at their
@@ -257,11 +266,7 @@
 			<span class="relative">
 				<LastFmIcon class="h-4 w-4 {connecting ? 'animate-pulse opacity-60' : ''}" />
 				{#if connecting}
-					<HugeiconsIcon
-						icon={Loading03Icon}
-						strokeWidth={2.5}
-						class="absolute -bottom-1.5 -right-2 h-3.5 w-3.5 animate-spin text-primary"
-					/>
+					<LimusicLoader class="absolute -bottom-1.5 -right-2 size-4" />
 				{:else if connected}
 					<!-- bg-background ring so the badge reads over the icon's stroke. -->
 					<HugeiconsIcon

@@ -5,13 +5,9 @@
 	import { fade, fly } from 'svelte/transition';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
-	import {
-		ArrowDown01Icon,
-		ArrowTurnBackwardIcon,
-		ArrowUp01Icon,
-		InfinityIcon
-	} from '@hugeicons/core-free-icons';
+	import { ArrowTurnBackwardIcon, InfinityIcon } from '@hugeicons/core-free-icons';
 	import TrackRow from '$lib/components/TrackRow.svelte';
+	import NowPlayingPill from '$lib/components/NowPlayingPill.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { Switch } from '$lib/components/ui/switch';
 	import * as api from '$lib/api';
@@ -28,20 +24,23 @@
 	import { dragScroll, QUEUE_ROW_MIME } from '$lib/dnd';
 	import { playback, prefs, setAutoplay, openAddToPlaylist } from '$lib/player.svelte';
 	import { lt } from '$lib/lt.svelte';
+	import { appearance } from '$lib/theme.svelte';
 	import { currentLocale, t } from '$lib/i18n.svelte';
 
 	const reducedMotion = new MediaQuery('(prefers-reduced-motion: reduce)');
 
 	// Guests are add-only in a session: no removing, reordering, clearing or autoplay of their own.
-	// The playing row can't be removed either (backend guards it too).
+	// The playing row can't be removed either (backend guards it too). A host who lets guests
+	// control the room gets their removes and reorders, run on the host's queue (#603).
 	const canEdit = $derived(lt.role !== 'guest');
+	const canReorder = $derived(canEdit || lt.guestControl);
 
 	// --- drag to reorder ---------------------------------------------------------------------
 	// Upcoming rows only: the playing track and what came before it stay put (the backend clamps to
 	// the same range). `dropAt` is the queue index the dragged row goes *in front of*.
 	let dragFrom = $state<number | null>(null);
 	let dropAt = $state<number | null>(null);
-	const canDrag = (i: number) => canEdit && i > playback.queue.currentIndex;
+	const canDrag = (i: number) => canReorder && i > playback.queue.currentIndex;
 
 	function onDragStart(e: DragEvent, i: number) {
 		if (!e.dataTransfer) return;
@@ -291,7 +290,7 @@
 					hideRating
 					onplay={() => play(i)}
 					onAdd={() => openAddToPlaylist(item)}
-					onRemove={canEdit && i !== playback.queue.currentIndex
+					onRemove={canReorder && i !== playback.queue.currentIndex
 						? () => api.removeFromQueue(i)
 						: undefined}
 					removeLabel={t('player.remove_from_queue')}
@@ -334,7 +333,7 @@
 				title={t('settings.playback.autoplay_hint')}
 			>
 				{t('player.autoplay')}
-				<Switch size="sm" checked={prefs.autoplay} onCheckedChange={setAutoplay} />
+				<Switch size="sm" checked={playback.queue.autoplay ?? prefs.autoplay} onCheckedChange={setAutoplay} />
 			</label>
 		{/if}
 	</div>
@@ -407,17 +406,7 @@
 			<p class="p-4 text-sm text-muted-foreground">{t('player.empty_queue')}</p>
 		{/if}
 	</div>
-	<!-- After the scroller in the DOM, so it paints after it: a transition painted before a scroller
-	     can blank its scrollbar on WebKitGTK (docs/UI-PERFORMANCE.md). Opacity only. -->
-	{#if away}
-		<button
-			class="absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border bg-popover px-3 py-1.5 text-xs font-medium text-popover-foreground shadow-lg hover:bg-accent"
-			onclick={() => toPlaying(true)}
-			transition:fade={{ duration: reducedMotion.current ? 0 : 150 }}
-		>
-			<!-- altIcon/showAlt: `icon` is frozen at mount. -->
-			<HugeiconsIcon icon={ArrowDown01Icon} altIcon={ArrowUp01Icon} showAlt={awayAbove} class="size-3.5" />
-			{t('player.now_playing')}
-		</button>
+	{#if away && appearance.nowPlayingPill}
+		<NowPlayingPill above={awayAbove} onclick={() => toPlaying(true)} />
 	{/if}
 </div>

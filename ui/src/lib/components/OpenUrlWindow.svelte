@@ -15,7 +15,7 @@
 	import { loadSkin } from '../skin/skinApi.js';
 	import { frameMouse } from '../skin/frameWindow.js';
 	import { isLit, setActivePart } from '../skin/focus.js';
-	import { openLink } from '../skin/playlistActions.js';
+	import { LINK_PROBLEMS, openLink } from '../skin/playlistActions.js';
 
 	const WIDTH = 275;
 	/** The text box and OK beside it, and the status under them: up to two lines, wrapped. */
@@ -72,10 +72,7 @@
 				close();
 				return;
 			}
-			status =
-				result === 'spotify-playlist'
-					? 'A Spotify playlist: use Import from Spotify to bring it over'
-					: "That isn't a YouTube Music, Spotify or radio stream link";
+			status = LINK_PROBLEMS[result];
 		} catch (e) {
 			status = `Couldn't open it: ${e}`;
 		} finally {

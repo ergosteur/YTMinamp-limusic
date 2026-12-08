@@ -10,10 +10,89 @@ of the app. Opening it hides the main window. ✕ in the skin's titlebar, Alt+F4
 to the tray when Limusic's "Close to system tray" is on (the default; Options ▸ ✕ closes to tray
 is the same setting), and quit when it's off, as Winamp's ✕ did; Close to tray (Ctrl+W, ⌘W on
 macOS) always goes there. In the tray, every Winamp window is hidden (`winamp::hide_to_tray`) and
-playback goes on; every way back (`tray::show_main`: the tray, a second launch, the media keys'
-raise) shows them again as they were (`winamp::restore_from_tray`). With no tray to come back to,
-✕ quits and Close to tray says so. Switch to Limusic mode closes the Winamp windows and shows
-Limusic's, through `tray::show_main`, the same path the mini player uses.
+playback goes on. With no tray to come back to, ✕ quits and Close to tray says so.
+
+While Winamp mode is open, every way back to the app brings it forward (from the tray, as the
+windows were): the tray icon and its Show item, MPRIS Raise (a media widget's click), Limusic's
+show-app hotkey, a second launch and `--raise` (`tray::show_main`, `winamp::come_back`). Only
+**Switch to Limusic mode** and `--mode limusic` leave it, closing the Winamp windows and showing
+Limusic's (`winamp::switch_to_limusic`).
+
+## Links from outside the app
+
+A link can be given to the running app on the command line (`ytminamp <link>`) or, on Linux, by
+MPRIS `OpenUri` (`playerctl -p ytminamp open <link>`). With Winamp mode open, on screen or in the
+tray, it plays there as Open URL (Ctrl+L) would play it: YouTube, YouTube Music, Spotify and
+internet radio links. The title ticker says why one couldn't be. A second launch, with or without
+a link, also brings Winamp mode to the front (from the tray too) rather than switching to Limusic's
+window; `OpenUri` leaves the windows where they are. With Winamp mode closed, both bring up
+Limusic's window and open a link as Limusic does (YouTube and Spotify links only).
+
+The path is `winamp::take_links` to `followOpenLinks` (`ui/src/lib/skin/playlistActions.js`), on an
+event of its own, `winamp-open-link`. The MPRIS library lists no `SupportedUriSchemes`. A link on a
+cold launch still goes to Limusic's window, as upstream has it.
+
+## Command line
+
+`ytminamp --next` and the like steer the running app on every platform (`src-tauri/src/cli.rs`;
+`ytminamp --help` lists them):
+
+| Option | Does |
+|---|---|
+| `--play`, `--pause`, `--play-pause` | `--play` never pauses; it loads a stopped or restored track |
+| `--play <link>` | Play it now: a song in a new queue (then radio, if autoplay is on), an album or playlist, an artist's radio, a radio stream or `.m3u`/`.pls` file |
+| `--stop` | Winamp's Stop in Winamp mode; with Limusic's window, pause |
+| `--next`, `--prev` | As the buttons |
+| `--seek 90`, `1:30`, `+10`, `-10` | To a time, or by seconds |
+| `--volume 50`, `+5`, `-5` | 0-100 |
+| `--shuffle on\|off\|toggle`, `--repeat off\|all\|one` | |
+| `--stop-after-current on\|off\|toggle` | Only with Winamp mode open |
+| `--add <link>`, `--play-next <link>` | Queue a song, album, playlist (YouTube or Spotify track and album links), radio stream or `.m3u`/`.pls` file (its web streams) |
+| `--mode winamp\|limusic`, `--raise`, `--quit` | |
+
+`--option=value` works too. They run in the order given, then any link or skin file; links to queue
+are resolved by the UI afterwards, so they don't hold up the rest. Verbs show and focus nothing
+(`--raise`, `--mode` and a skin file aside; with Winamp mode closed, a link to play brings up
+Limusic's window).
+
+- **Not running:** `--play`, `--add`, `--play-next`, `--mode`, `--raise`, links and skin files
+  start the app, which runs the verbs once the saved queue is back. A launch with only other verbs
+  exits with status 1, asking the single-instance lock whether there's an app (`cli::running`).
+- **One way:** the second launch hands its arguments over and exits 0, whatever comes of them
+  (`--search`, below, never reaches the running app).
+  Mistakes in the options themselves exit 2 with a message. To read the state, on Linux, use
+  MPRIS (`playerctl`).
+- **Listen Together** guests are refused as the UI refuses them.
+
+### Search
+
+`ytminamp --search <words>` prints what the app's search page would list, as a JSON array with a
+result to a line (`src-tauri/src/cli_search.rs`):
+
+```json
+[
+  {"artist": "…", "album": null, "title": null, "length": null, "type": "artist", "link": "https://music.youtube.com/channel/UC…"},
+  {"artist": "…", "album": "…", "title": "…", "length": "3:12", "type": "song", "link": "https://youtu.be/…"}
+]
+```
+
+By default the sections and order are the All tab's: top result, five songs, albums, artists, four
+videos, playlists. `--type songs|videos|albums|artists|playlists` lists one kind, `--limit <n>`
+cuts the list. Every key is always there, `null` where there's nothing. The links work with
+`--play`, `--add` and `--play-next` (an artist can only be played):
+
+```sh
+ytminamp --play "$(ytminamp --search 'words' --type songs --limit 1 | jq -r '.[0].link')"
+```
+
+- It runs in the process the command started and exits, so the app needn't be running and isn't
+  touched.
+- **Signed out:** no cookie is read, so nothing goes into the account's search history, results
+  aren't personalised, and no session cookie can be rotated under the running app. The language,
+  proxy, blocked artists and "hide music videos" settings apply, read from the app's database.
+- Control and bidirectional characters are stripped from YouTube's text.
+- Exits 1 on an empty list (`[]`, rare: YouTube matches loosely) or a failed search, with the
+  reason on standard error; 2 for bad options. `--search` takes `--type` and `--limit` only.
 
 ## Where things live
 
@@ -50,10 +129,19 @@ merge conflicts, these are the places:
 - `src-tauri/src/lib.rs` — `mod winamp`, command registration, the `only_ui` window allowlist, the
   close-request handler (its `winamp::LABEL` arm, `close_hides` made `pub(crate)`), the window-state plugin's filter,
   which tracks the Winamp windows too (restored by `winamp::restore_place`, not by the plugin), and the
-  single-instance callback (a `music.youtube.com` link stays in Winamp mode instead of tearing it
-  down for Limusic's Open-link dialog, when Winamp is already on screen).
-- `src-tauri/src/tray.rs` — `show_main` brings Winamp mode back from the tray, or else also closes
-  the Winamp window.
+  single-instance callback (with Winamp mode open, a launch brings it forward, with any link,
+  instead of tearing it down: [Links from outside the app](#links-from-outside-the-app)).
+- `src-tauri/src/media.rs` — MPRIS `OpenUri`, one arm of `handle_event`.
+- Opening skin files: `lib.rs` (taken out of the launch arguments, macOS's `RunEvent::Opened`,
+  the command), `commands::show_main` (a waiting skin starts Winamp mode), `tauri.conf.json`
+  (`fileAssociations`, and the MIME type's file in the deb and RPM).
+- `ui/src/routes/+layout.svelte` — the Winamp window follows those links (`followOpenLinks`);
+  it and Limusic's follow links to queue (`followQueuedLinks`).
+- Command line: `lib.rs` (`cli::launch` on the launch arguments, `cli::second_launch` in the
+  single-instance callback, `cli::startup` after `restore_queue`, the command). `cli.rs` refuses
+  unknown `--options`: one upstream adds goes in its `UPSTREAM_FLAGS`.
+- `src-tauri/src/tray.rs` — `show_main` asks `winamp::come_back` first; the rest of it is
+  `show_limusic`, which also closes the Winamp window.
 - `crates/player/src/lib.rs` — `Player::audio_info` (kbps/kHz/channels for the display),
   `set_extra_af` / `af_command` / `af_metadata` (the EQ and analyzer filters), `set_keep_open`
   (Stop after current).
@@ -114,9 +202,23 @@ right-click menu (**Analyser levels**, remembered as `vizLevels`):
 
 Both measure the music before the volume control, as Winamp's analyzer does. mpv filters
 ahead of its output buffer, so the levels are held back 0.2 s to line up with what plays.
-Falloff and peak hold run per frame in `ui/src/lib/skin/render/visualizer.js`, coloured from the
-skin's `viscolor.txt` (stock Winamp palette for missing slots). Paused, the bars and peaks hold
-where they were, as Winamp's do, instead of falling. Click the analyzer to turn it off/on.
+Falloff and peak hold run at 60 steps a second in `ui/src/lib/skin/render/visualizer.js`, coloured
+from the skin's `viscolor.txt` (stock Winamp palette for missing slots). Paused, the bars and peaks
+hold where they were, as Winamp's do, instead of falling. Click the analyzer to turn it off/on;
+off (and with no MilkDrop window), nothing is read from mpv or sent to the page.
+
+The analyzer's right-click menu has Winamp's **Refresh rate** (remembered as `vizRefresh`): Full
+(~60 fps, whatever the display's rate), Half, Quarter or Eighth. Bars fall at the same speed at
+any of them; only the number of frames drawn changes. On Linux that's most of the analyzer's
+cost: every frame costs WebKitGTK about the same however small the change, about a fifth of a
+core at Full on a fast desktop (the app's main thread copying the window to the screen) and
+three quarters of one on a 4-core VM with software GL (WebKit compositing on the CPU), against a
+third of one at Quarter. Rust sends levels only as often as they're drawn.
+
+The analysis filter (`@viz`) is in mpv's chain only while something shows its levels, the
+analyzer or a MilkDrop window: `astats` measuring 21 channels costs about 3% of a core on a recent
+desktop CPU and a quarter of one on an older server one. Turning the analyzer off, or closing the
+Winamp window, takes it out (the chain is rebuilt, the one moment audio can hiccup); the EQ stays.
 
 If mpv refuses the filter (a libmpv whose ffmpeg lacks one of them), no levels arrive and the
 analyzer plays test patterns while music plays rather than sitting empty: sweeps at different
@@ -313,6 +415,9 @@ Ctrl+V) pauses at the end of the playing track instead of going on: mpv's `keep-
 while it's set. It's spent once it fires ("Stopped after current" in the title), and Play then goes
 on to the next track. **Stop w/ fadeout** (Shift+V) brings the volume down over a second and a
 half, then Stops, and puts the volume back.
+
+**Crossfade** and **Crossfade length** (Playback ▸, last; 1 to 10 seconds) are Limusic's own
+settings (Settings > Playback), so the two always agree.
 
 ## Clutterbar, double size, always on top
 
@@ -669,6 +774,35 @@ Options ▸ **Allow skin transparency (YTMinamp)** (on; `skinTransparency` in wi
 off for skins drawn exactly as Winamp draws them; the Winamp window reloads the skin and the
 others follow (`winamp-skin-reload`, then `winamp-skin-changed`).
 
+### Installing a skin file
+
+A skin file arrives by the Skins menu's or the Skin Browser's **Load skin…** (.wsz or .zip), or is
+opened with the app: a `.wsz` double-clicked in the file manager, or given on the command line
+(`ytminamp skin.wsz`, to the running app too), which opens Winamp mode (`winamp::take_skin_args`;
+of several, the first; web addresses aren't fetched). All three go through
+`ui/src/lib/skin/installSkin.js`:
+
+1. **Check** (`winamp_check_skin`, `skin::check`). Refused: not a zip, or one with overlapping
+   entries; more than 1000 files; a file that doesn't unpack with its checksum right (damaged or
+   encrypted) or is over the size limits; a program, script, shortcut or MAKI file, by extension
+   or by an `MZ` / ELF header; no `main.bmp`, or one smaller than 275×116. Sheets that can't be
+   drawn are named in the question and left out. It isn't a virus scan.
+2. **Ask**: "Install … and switch to it?", saying to install only trusted skins. This matters for
+   opened files: a browser can be set to open its downloads by itself. One already in the skins
+   folder is switched to (asked about first if opened from outside).
+3. **Install** (`import_wsz_skin`): only the bytes that were checked (by digest), checked again.
+
+The Skin Browser's **Ask before installing skins** (on; `skinInstallAsk` in winamp.json) turns the
+questions off; the check stays, and replacing a different skin of the same file name is still asked
+about. Skins already in the folder, or copied there by hand, aren't checked this way: they load as
+Winamp would load them, within the parser's limits.
+
+The installers register `.wsz` as `application/x-winamp-skin` (a zip subtype:
+`packaging/linux/ytminamp-mime.xml`; the desktop entry's `Exec` takes files with `%F`).
+
+Text from a skin file shown in a dialog goes through `installSkin.js`'s `shown`: on Linux the
+dialog library passes the message to GTK as a printf format.
+
 ## Window shape
 
 `region.txt` is a list of polygons Winamp ORs together (rounded corners are typically several
@@ -746,7 +880,13 @@ under the same file name: do not upload it in place of the 44 one.
 The plain build also packs the same unstripped binary as `dist/ytminamp-debug.x86_64.rpm`, to
 install on another Fedora (`packaging/fedora/ytminamp-debug.spec`, which reads its version,
 descriptions and dependencies from `tauri.conf.json`). It's made by `rpmbuild`, in seconds:
-Tauri's bundler took over eight minutes on the 170 MB binary. Release RPMs stay Tauri's.
+Tauri's bundler took over eight minutes on the 170 MB binary. Release RPMs stay Tauri's. It is
+unsigned, and Fedora 45's rpm refuses it without `--nosignature` (the digests are still checked);
+`--replacepkgs --replacefiles` install it over a build with the same N:
+
+```sh
+sudo rpm -Uvh --nosignature --replacepkgs --replacefiles dist/ytminamp-debug.x86_64.rpm
+```
 
 N is the build number (see [Releases](#releases)). Cargo's build directory is a podman volume
 per checkout (`ytminamp-target-<directory name>`): every checkout mounts at the same path in the
@@ -801,7 +941,7 @@ error and the app aborts.
 Development happens in a private git repository, synced to
 [ergosteur/YTMinamp-limusic](https://github.com/ergosteur/YTMinamp-limusic), a GitHub fork of
 Limusic: its `ytminamp` branch (the default) carries Winamp mode, one commit per sync;
-`upstream-master` is Limusic as this is based on it (1.3.0) and `upstream-dev` Limusic's `dev`.
+`upstream-master` is Limusic as this is based on it (1.5.0) and `upstream-dev` Limusic's `dev`.
 
 ### Releases
 

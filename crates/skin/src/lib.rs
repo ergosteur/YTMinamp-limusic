@@ -10,6 +10,7 @@
 
 mod archive;
 mod bmp;
+mod check;
 mod error;
 mod genex;
 mod pledit;
@@ -19,6 +20,7 @@ mod viscolor;
 use std::collections::HashMap;
 
 pub use bmp::Image as Sprite;
+pub use check::check;
 pub use error::Error;
 pub use genex::{colors as genex_colors, Genex};
 pub use pledit::Pledit;
@@ -91,17 +93,15 @@ pub fn load(bytes: &[u8]) -> Result<Skin, Error> {
         return Err(Error::MissingMainBmp);
     }
 
-    let region = archive
-        .read("region.txt")
-        .map(|bytes| region::parse(&String::from_utf8_lossy(&bytes)));
-    let viscolor = archive
-        .read("viscolor.txt")
-        .map(|bytes| viscolor::parse(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_default();
-    let pledit = archive
-        .read("pledit.txt")
-        .map(|bytes| pledit::parse(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_default();
+    // An absurdly big settings file is left out: its parse would be work, and data for the UI,
+    // out of all proportion.
+    let mut text = |name| {
+        let bytes = archive.read(name).filter(|b| b.len() as u64 <= archive::MAX_TEXT)?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let region = text("region.txt").map(|t| region::parse(&t));
+    let viscolor = text("viscolor.txt").map(|t| viscolor::parse(&t)).unwrap_or_default();
+    let pledit = text("pledit.txt").map(|t| pledit::parse(&t)).unwrap_or_default();
 
     Ok(Skin { sprites, region, viscolor, pledit })
 }

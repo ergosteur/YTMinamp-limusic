@@ -31,6 +31,9 @@ pub use imp::{init, set_icon, set_playing};
 /// [`set_available`] when `init` fails.
 static AVAILABLE: AtomicBool = AtomicBool::new(true);
 
+/// Last known visibility of the main window.
+static LAST_VISIBLE: AtomicBool = AtomicBool::new(true);
+
 /// Can the window be brought back from the tray? See [`AVAILABLE`].
 pub fn available() -> bool {
     AVAILABLE.load(Ordering::Relaxed)
@@ -44,10 +47,16 @@ pub fn set_available(val: bool) {
 /// Every "come back" path — tray menu, tray click, second launch, the widget's restore button —
 /// goes through here so they can't drift apart.
 pub fn show_main(app: &AppHandle) {
-    // ytminamp: Winamp mode closed to the tray comes back as Winamp mode.
-    if crate::winamp::restore_from_tray(app) {
+    // ytminamp: with Winamp mode open (on screen or in the tray), coming back is that coming
+    // forward; switching to Limusic's window is `winamp::switch_to_limusic`.
+    if crate::winamp::come_back(app) {
         return;
     }
+    show_limusic(app);
+}
+
+/// Limusic's window, in place of the mini player or Winamp mode.
+pub fn show_limusic(app: &AppHandle) {
     crate::mini::close(app);
     crate::winamp::close(app);
     if let Some(w) = app.get_webview_window("main") {
@@ -67,7 +76,19 @@ pub fn show_main(app: &AppHandle) {
 /// hidden, it grew 137 MB and held it, then dropped the whole lot within two seconds of the window
 /// being shown again. A night in the tray is thousands of those. See `theme.svelte.ts`.
 pub fn set_main_visible(app: &AppHandle, visible: bool) {
+    LAST_VISIBLE.store(visible, Ordering::Relaxed);
     let _ = app.emit_to("main", "ui-visible", visible);
+}
+
+/// Sync main window visibility (Windows/Linux do not tell the page about minimize).
+pub fn sync_main_visible(window: &tauri::Window) {
+    if window.label() != "main" {
+        return;
+    }
+    let visible = window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false);
+    if visible != LAST_VISIBLE.load(Ordering::Relaxed) {
+        set_main_visible(window.app_handle(), visible);
+    }
 }
 
 /// Shared by both backends: menu ids are the contract between them.
@@ -271,6 +292,17 @@ mod imp {
             .tooltip(crate::brand::NAME)
             .on_menu_event(|app, event| handle_menu(app, event.id.as_ref()))
             .on_tray_icon_event(|tray, event| {
+                #[cfg(target_os = "macos")]
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: tauri::tray::MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    show_main(tray.app_handle());
+                }
+
+                #[cfg(not(target_os = "macos"))]
                 if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = event {
                     show_main(tray.app_handle());
                 }
@@ -278,7 +310,14 @@ mod imp {
         if let Some(icon) = crate::appicon::current(app) {
             builder = builder.icon(sized(&icon));
         }
-        builder.build(app)?;
+        let tray = builder.build(app)?;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = tray.set_tooltip(Some("Limusic"));
+            patch_macos_tray();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = tray;
 
         app.manage(TrayState { play_pause });
         Ok(())
@@ -310,6 +349,122 @@ mod imp {
     #[cfg(not(target_os = "windows"))]
     fn sized(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
         icon.clone().to_owned()
+    }
+
+    /// Detaches the tray menu until right-click so AppKit won't swallow left-clicks
+    /// (backport of upstream tauri-apps/tray-icon#365 for tray-icon 0.24). Only macOS 27 needs it;
+    /// delete it with the move to tauri 2.12, which pulls tray-icon 0.25.1 with the fix.
+    #[cfg(target_os = "macos")]
+    fn patch_macos_tray() {
+        use std::sync::{Once, OnceLock};
+
+        use objc2::ffi::{
+            class_addMethod, objc_getAssociatedObject, objc_setAssociatedObject,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+        };
+        use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+        use objc2::{msg_send, sel, Encode};
+
+        static MENU_KEY: u8 = 0;
+        static ORIG_RIGHT_DOWN: OnceLock<Imp> = OnceLock::new();
+        static ONCE: Once = Once::new();
+
+        unsafe fn window_status_item(win: *mut AnyObject) -> *mut AnyObject {
+            if win.is_null() {
+                return std::ptr::null_mut();
+            }
+            let has_item: Bool = msg_send![win, respondsToSelector: sel!(statusItem)];
+            if has_item.as_bool() {
+                msg_send![win, statusItem]
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+
+        extern "C-unwind" fn accepts_first_mouse(
+            _: *mut AnyObject,
+            _: Sel,
+            _: *mut AnyObject,
+        ) -> Bool {
+            Bool::YES
+        }
+
+        extern "C-unwind" fn hook_right_mouse_down(
+            this: *mut AnyObject,
+            cmd: Sel,
+            event: *mut AnyObject,
+        ) {
+            unsafe {
+                let win: *mut AnyObject = msg_send![this, window];
+                let status_item = window_status_item(win);
+                let menu = if !status_item.is_null() {
+                    objc_getAssociatedObject(status_item, (&raw const MENU_KEY).cast())
+                } else {
+                    std::ptr::null()
+                };
+                if !status_item.is_null() && !menu.is_null() {
+                    let _: () = msg_send![status_item, setMenu: menu];
+                }
+
+                if let Some(&orig_imp) = ORIG_RIGHT_DOWN.get() {
+                    let orig: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) =
+                        std::mem::transmute(orig_imp);
+                    orig(this, cmd, event);
+                }
+
+                if !status_item.is_null() && !menu.is_null() {
+                    let _: () = msg_send![status_item, setMenu: std::ptr::null::<AnyObject>()];
+                }
+            }
+        }
+
+        unsafe {
+            let Some(ns_app_cls) = AnyClass::get(c"NSApplication") else {
+                return;
+            };
+            let ns_app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+            let windows: *mut AnyObject = msg_send![ns_app, windows];
+            let count: usize = msg_send![windows, count];
+            for i in 0..count {
+                let win: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+                let status_item = window_status_item(win);
+                if status_item.is_null() {
+                    continue;
+                }
+                let menu: *mut AnyObject = msg_send![status_item, menu];
+                if menu.is_null() {
+                    continue;
+                }
+                objc_setAssociatedObject(
+                    status_item,
+                    (&raw const MENU_KEY).cast(),
+                    menu,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+                );
+                let _: () = msg_send![status_item, setMenu: std::ptr::null::<AnyObject>()];
+            }
+
+            ONCE.call_once(|| {
+                let Some(cls) = AnyClass::get(c"TaoTrayTarget") else {
+                    return;
+                };
+                let cls_mut = cls as *const AnyClass as *mut AnyClass;
+                if let Some(method) = cls.instance_method(sel!(rightMouseDown:)) {
+                    let imp: Imp = std::mem::transmute(
+                        hook_right_mouse_down
+                            as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    );
+                    let orig = method.set_implementation(imp);
+                    let _ = ORIG_RIGHT_DOWN.set(orig);
+                }
+                let types = std::ffi::CString::new(format!("{}@:@", Bool::ENCODING)).unwrap();
+                let accepts_imp: Imp = std::mem::transmute(
+                    accepts_first_mouse
+                        as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
+                );
+                class_addMethod(cls_mut, sel!(acceptsFirstMouse:), accepts_imp, types.as_ptr());
+            });
+        }
     }
 }
 

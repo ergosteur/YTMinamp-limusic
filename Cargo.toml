@@ -6,11 +6,12 @@ members = [
     "crates/listen-protocol",
     "crates/sync-server",
     "crates/skin",
+    "crates/karaoke",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "1.3.0"
+version = "1.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -34,3 +35,19 @@ listen-protocol = { path = "crates/listen-protocol" }
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# karaoke DSP is far too slow unoptimized in dev builds
+[profile.dev.package.karaoke]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.flacenc]
+opt-level = 3
+
+[profile.dev.package.rubato]
+opt-level = 3
+
+[profile.dev.package.ort]
+opt-level = 3

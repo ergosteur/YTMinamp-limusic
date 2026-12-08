@@ -4,9 +4,9 @@
 //! Same pattern as `mini.rs`: it loads the same SPA as every other window — the root layout
 //! branches on the window label — so there is no second bundle and no second copy of playback
 //! state. Every event this app emits is global (`app.emit`), so this webview is driven by the
-//! same stream as `main` and `mini`. Opening it hides the main window; coming back always goes
-//! through [`crate::tray::show_main`], exactly like the mini player, so the two restore paths
-//! can never disagree about what "show Limusic" means.
+//! same stream as `main` and `mini`. Opening it hides the main window. While it's open, the ways
+//! back to the app ([`crate::tray::show_main`]) bring it forward ([`come_back`]); only Switch to
+//! Limusic mode and `--mode limusic` leave it ([`switch_to_limusic`]).
 //!
 //! The skin-loading side (parsing a `.wsz` into something the UI can draw) is unrelated to the
 //! window itself and lives in the back half of this file only because both are "Winamp mode" —
@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const LABEL: &str = "winamp";
 /// The panels that can float in windows of their own (docked, they're drawn inside [`LABEL`]),
@@ -51,12 +51,234 @@ pub fn window_labels() -> impl Iterator<Item = String> {
     std::iter::once(LABEL.to_owned()).chain(PANELS.iter().map(|p| format!("winamp-{p}")))
 }
 
-/// Whether Winamp mode is on screen right now: open and visible, not closed to the tray (that
-/// leaves the window existing but hidden) and not just a preference for next launch (see
-/// `start_in_winamp`). A second launch's link stays here instead of tearing this down for
-/// Limusic's Open-link dialog, which never renders in this window.
-pub fn is_showing(app: &AppHandle) -> bool {
-    app.get_webview_window(LABEL).is_some_and(|w| w.is_visible().unwrap_or(false))
+/// Sent to the Winamp window with links from outside the app. A name of its own: Limusic's
+/// `open-link` listener in the main window hears events sent to any window, so under that name it
+/// would open the link as well.
+const OPEN_LINK_EVENT: &str = "winamp-open-link";
+
+/// Links handed to the running app, while Winamp mode is open (on screen or in the tray), go to
+/// the Winamp window to play. False, with nothing sent, when it isn't open or the arguments are
+/// only flags. The UI decides which argument is a link (`followOpenLinks`).
+pub fn take_links(app: &AppHandle, args: &[String]) -> bool {
+    if app.get_webview_window(LABEL).is_none() || args.iter().all(|a| a.starts_with('-')) {
+        return false;
+    }
+    if let Err(e) = app.emit_to(LABEL, OPEN_LINK_EVENT, args) {
+        tracing::warn!(error = %e, "couldn't hand the link to the Winamp window");
+    }
+    true
+}
+
+/// A second launch (the single-instance callback in lib.rs, `cwd` the new process's). A skin file
+/// opens in Winamp mode. With Winamp mode open, any launch brings it to the front, playing a link
+/// if given one rather than Limusic's link dialog. True when dealt with here.
+pub fn second_launch(app: &AppHandle, args: &[String], cwd: &str) -> bool {
+    let mut args = args.get(1..).unwrap_or_default().to_vec();
+    if take_skin_args(&mut args, std::path::Path::new(cwd)) {
+        show_opened_skin(app);
+        return true;
+    }
+    if app.get_webview_window(LABEL).is_none() {
+        return false;
+    }
+    take_links(app, &args);
+    raise(app);
+    true
+}
+
+/// A skin file the system asked the app to open, waiting for the Winamp window to ask the user
+/// about it ([`winamp_opened_skin`]).
+static OPENED_SKIN: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Tells a Winamp window already up that there's a skin waiting.
+const OPEN_SKIN_EVENT: &str = "winamp-open-skin";
+
+/// The skin file an argument names, if it names one: a `.wsz` path (relative to `cwd`) or
+/// `file:` URL. Web addresses aren't fetched.
+fn skin_path(arg: &str, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    if arg.starts_with('-') {
+        return None;
+    }
+    let path = if arg.starts_with("file:") {
+        tauri::Url::parse(arg).ok()?.to_file_path().ok()?
+    } else if arg.contains("://") {
+        return None;
+    } else {
+        cwd.join(arg)
+    };
+    path.extension()?.to_str()?.eq_ignore_ascii_case("wsz").then_some(path)
+}
+
+/// Take the skin files out of launch arguments, keeping the first for the Winamp window to open.
+/// True if there was one.
+pub fn take_skin_args(args: &mut Vec<String>, cwd: &std::path::Path) -> bool {
+    let mut first = None;
+    args.retain(|arg| match skin_path(arg, cwd) {
+        Some(path) => {
+            first.get_or_insert(path);
+            false
+        }
+        None => true,
+    });
+    let Some(path) = first else { return false };
+    *OPENED_SKIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    true
+}
+
+/// Whether a skin is waiting to be asked about.
+fn skin_waiting() -> bool {
+    OPENED_SKIN.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Bring up Winamp mode to ask about the waiting skin: told by the event if it's already open,
+/// otherwise it asks for the skin once it has mounted.
+pub fn show_opened_skin(app: &AppHandle) {
+    let open_already = app.get_webview_window(LABEL).is_some();
+    show_mode(app);
+    if open_already {
+        if let Err(e) = app.emit_to(LABEL, OPEN_SKIN_EVENT, ()) {
+            tracing::warn!(error = %e, "couldn't tell the Winamp window about the skin");
+        }
+    }
+}
+
+/// Winamp mode, opened or brought to the front.
+pub fn show_mode(app: &AppHandle) {
+    if app.get_webview_window(LABEL).is_some() {
+        raise(app);
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::mini::close(&handle);
+        if let Err(e) = open(&handle) {
+            tracing::warn!("{e}");
+        }
+    });
+}
+
+/// The file of the skin waiting to be opened, handed over once.
+#[tauri::command]
+pub fn winamp_opened_skin() -> Option<String> {
+    let waiting = OPENED_SKIN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    waiting.map(|path| path.to_string_lossy().into_owned())
+}
+
+/// What the UI needs to ask about installing a skin file.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckedSkin {
+    /// The file's name without the extension.
+    pub name: String,
+    /// Its size in bytes.
+    pub size: usize,
+    /// Where it already is in the skins folder (that file, or an identical one by its name):
+    /// nothing to install.
+    pub installed: Option<String>,
+    /// Installing it would replace a different skin of the same file name.
+    pub replaces: bool,
+    /// Its bitmaps that can't be drawn (`skin::check`).
+    pub undrawn: Vec<String>,
+    /// Of the bytes checked: [`import`] installs those and no others.
+    pub digest: String,
+}
+
+/// To tell whether a file is still the one that was checked (and it's checked again on import).
+fn digest(bytes: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    Md5::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Check a skin file against `skin::check` and the skins folder `dir`; an error if it isn't a
+/// sound skin, so the user isn't asked about one.
+fn check_skin_file(path: &std::path::Path, dir: &std::path::Path) -> Result<CheckedSkin, String> {
+    if !is_skin_file(path) {
+        return Err(format!("{} isn't a .wsz or .zip skin", path.display()));
+    }
+    let bytes = read_skin_file(path)?;
+    let undrawn = skin::check(&bytes).map_err(|e| e.to_string())?;
+    let file = path.file_name().ok_or("no file name")?;
+    let dest = dir.join(file);
+    // A file inside the folder, however it was reached, by the path the skin menu lists it under.
+    let inside = match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        (Ok(path), Ok(real_dir)) => path.strip_prefix(real_dir).ok().map(|rest| dir.join(rest)),
+        _ => None,
+    };
+    let installed =
+        inside.or_else(|| read_skin_file(&dest).is_ok_and(|b| b == bytes).then(|| dest.clone()));
+    Ok(CheckedSkin {
+        name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        size: bytes.len(),
+        replaces: installed.is_none() && (dest.exists() || dest.is_symlink()),
+        installed: installed.map(|p| p.to_string_lossy().into_owned()),
+        undrawn,
+        digest: digest(&bytes),
+    })
+}
+
+/// Check a skin file picked or opened, before the user is asked about it.
+#[tauri::command]
+pub async fn winamp_check_skin(app: AppHandle, path: String) -> Result<CheckedSkin, String> {
+    let dir = skins_dir(&app)?;
+    // CPU work, as in `load`.
+    tauri::async_runtime::spawn_blocking(move || check_skin_file(std::path::Path::new(&path), &dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Limusic's window instead, wherever Winamp mode is, the tray included.
+pub fn switch_to_limusic(app: &AppHandle) {
+    IN_TRAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::tray::show_limusic(app);
+}
+
+/// `tray::show_main` while Winamp mode is open (a tray click or its Show item, MPRIS Raise, the
+/// show-app hotkey): Winamp mode comes to the front. False, for Limusic's way, when it isn't open
+/// or the mini player is up, whose restore button goes back to Limusic's window.
+pub fn come_back(app: &AppHandle) -> bool {
+    if restore_from_tray(app) {
+        return true;
+    }
+    if app.get_webview_window(LABEL).is_none() || app.get_webview_window(crate::mini::LABEL).is_some() {
+        return false;
+    }
+    raise(app);
+    true
+}
+
+/// `--mode` given at launch, over "Always start in Winamp mode" this once.
+static START_AS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+pub fn start_as(winamp_mode: bool) {
+    *START_AS.lock().unwrap_or_else(|e| e.into_inner()) = Some(winamp_mode);
+}
+
+/// Whether this launch opens in Winamp mode (`commands::show_main`): a skin file waiting to be
+/// opened does, then `--mode`, then the user's setting.
+pub fn opens_at_start(app: &AppHandle) -> bool {
+    let asked = START_AS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    skin_waiting() || asked.unwrap_or_else(|| start_in_winamp(app))
+}
+
+/// Winamp mode to the front, from the tray if that's where it is.
+pub fn raise(app: &AppHandle) {
+    if restore_from_tray(app) {
+        return;
+    }
+    if let Some(w) = app.get_webview_window(LABEL) {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Links from MPRIS `OpenUri`, or given with command-line verbs. Winamp mode plays one where it
+/// is, without taking the focus; otherwise they go the way of a second launch with a link
+/// (lib.rs): Limusic's window, which opens it.
+pub fn open_links(app: &AppHandle, args: &[String]) {
+    if !take_links(app, args) {
+        crate::tray::show_main(app);
+        let _ = app.emit_to("main", "open-link", args);
+    }
 }
 
 /// Put a Winamp window back where it was last left, as the window-state plugin recorded it
@@ -161,10 +383,8 @@ pub fn hide_to_tray(app: &AppHandle) -> bool {
     true
 }
 
-/// Bring the Winamp windows back from the tray, if that's where they are: every way back
-/// (`tray::show_main`: the tray, a second launch, the media keys' raise) asks this first, so
-/// Winamp mode comes back as it went.
-pub fn restore_from_tray(app: &AppHandle) -> bool {
+/// Bring the Winamp windows back from the tray, if that's where they are, as they went.
+fn restore_from_tray(app: &AppHandle) -> bool {
     let labels = std::mem::take(&mut *IN_TRAY.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(main) = app.get_webview_window(LABEL) else { return false };
     if labels.is_empty() {
@@ -322,7 +542,6 @@ pub fn open_panel(app: &AppHandle, panel: &str, width: f64, height: f64) -> Resu
     let (handle, name) = (app.clone(), panel.to_owned());
     win.on_window_event(move |event| {
         if let tauri::WindowEvent::Destroyed = event {
-            use tauri::Emitter;
             let _ = handle.emit_to(LABEL, PANEL_CLOSED_EVENT, &name);
         }
     });
@@ -502,7 +721,6 @@ pub fn popup_menu(
 #[cfg(target_os = "linux")]
 fn build_menu(app: &AppHandle, label: &str, entries: &[MenuEntry]) -> gtk::Menu {
     use gtk::prelude::*;
-    use tauri::Emitter;
     let menu = gtk::Menu::new();
     for entry in entries {
         let item: gtk::MenuItem = if entry.separator {
@@ -830,16 +1048,20 @@ fn read_skin_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Copy a picked skin file into [`skins_dir`] and return its new path. Parsed first, so a file
-/// that isn't a usable skin never lands in the menu. A skin of the same name is only replaced
-/// with `replace` (the UI asks first).
-pub fn import(app: &AppHandle, src: &str, replace: bool) -> Result<String, String> {
+/// Copy a skin file into [`skins_dir`] and return its new path: the bytes the user was asked
+/// about (`digest`, from [`winamp_check_skin`]), checked again, so a file that isn't a sound skin
+/// never lands in the menu. A skin of the same name is only replaced with `replace` (the UI asks
+/// first).
+pub fn import(app: &AppHandle, src: &str, replace: bool, digest: &str) -> Result<String, String> {
     let src_path = std::path::Path::new(src);
     if !is_skin_file(src_path) {
         return Err(format!("{src} isn't a .wsz or .zip skin"));
     }
     let bytes = read_skin_file(src_path)?;
-    skin::load(&bytes).map_err(|e| format!("not a Winamp skin: {e}"))?;
+    if self::digest(&bytes) != digest {
+        return Err("the file changed after it was checked".into());
+    }
+    skin::check(&bytes).map_err(|e| e.to_string())?;
     let name = src_path.file_name().ok_or("no file name")?;
     let dest = skins_dir(app)?.join(name);
     if src_path != dest {
@@ -967,6 +1189,13 @@ pub fn set_viz_levels(levels: String) {
     crate::viz::set_linear(levels == "linear");
 }
 
+/// Whether the analyzer shows (`visMode`) and its refresh rate as a divisor of full (`vizRefresh`:
+/// 1, 2, 4 or 8), both remembered by the UI; `viz::start` reads them from there too.
+#[tauri::command]
+pub fn set_viz_display(analyzer: bool, refresh: u32) {
+    crate::viz::set_display(analyzer, refresh);
+}
+
 /// Whether a "stop after current" is set: every Winamp window's menus tick it from here.
 static STOP_AFTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1007,11 +1236,10 @@ pub async fn open_winamp(app: AppHandle) -> Result<(), String> {
     rx.await.map_err(|_| "winamp mode never answered".to_string())?
 }
 
-/// Swap back. Same path as the tray, so Winamp mode and the tray can't disagree about what
-/// "show Limusic" means.
+/// Swap back (Switch to Limusic mode).
 #[tauri::command]
 pub async fn close_winamp(app: AppHandle) -> Result<(), String> {
-    crate::tray::show_main(&app);
+    switch_to_limusic(&app);
     Ok(())
 }
 
@@ -1186,10 +1414,12 @@ pub async fn preview_wsz_skin(app: AppHandle, path: Option<String>) -> Result<Sk
     preview(&app, path).await
 }
 
-/// Copy a picked `.wsz` into the skins folder; returns its new path.
+/// Copy a checked skin file into the skins folder; returns its new path.
 #[tauri::command]
-pub async fn import_wsz_skin(app: AppHandle, path: String, replace: bool) -> Result<String, String> {
-    import(&app, &path, replace)
+pub async fn import_wsz_skin(app: AppHandle, path: String, replace: bool, digest: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || import(&app, &path, replace, &digest))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Show the skins folder in the file manager.
@@ -1282,6 +1512,49 @@ fn mean_luma(image: &skin::Sprite) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skin_arguments_are_told_from_links_and_flags() {
+        use std::path::{Path, PathBuf};
+        let cwd = Path::new("/home/u");
+        let found = |arg| super::skin_path(arg, cwd);
+        assert_eq!(found("a.wsz"), Some(PathBuf::from("/home/u/a.wsz")));
+        assert_eq!(found("/s/B.WSZ"), Some(PathBuf::from("/s/B.WSZ")));
+        #[cfg(unix)]
+        assert_eq!(found("file:///s/My%20Skin.wsz"), Some(PathBuf::from("/s/My Skin.wsz")));
+        assert_eq!(found("https://skins.example/a.wsz"), None);
+        assert_eq!(found("--a.wsz"), None);
+        assert_eq!(found("a.zip"), None);
+        assert_eq!(found("https://music.youtube.com/watch?v=x"), None);
+    }
+
+    #[test]
+    fn a_checked_skin_is_new_replacing_or_already_there() {
+        let root = std::env::temp_dir().join(format!("ytminamp-opened-{}", std::process::id()));
+        let dir = root.join("skins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = root.join("a.wsz");
+        std::fs::write(&from, super::DEFAULT_SKIN).unwrap();
+
+        let new = super::check_skin_file(&from, &dir).unwrap();
+        assert_eq!((new.name.as_str(), new.installed, new.replaces), ("a", None, false));
+        assert_eq!((new.digest, new.undrawn.len()), (super::digest(super::DEFAULT_SKIN), 0));
+
+        let dest = dir.join("a.wsz");
+        std::fs::write(&dest, b"another").unwrap();
+        let clash = super::check_skin_file(&from, &dir).unwrap();
+        assert_eq!((clash.installed, clash.replaces), (None, true));
+
+        std::fs::write(&dest, super::DEFAULT_SKIN).unwrap();
+        for path in [&from, &dest] {
+            let there = super::check_skin_file(path, &dir).unwrap();
+            assert_eq!((there.installed.as_deref(), there.replaces), (dest.to_str(), false));
+        }
+
+        std::fs::write(&from, b"not a zip").unwrap();
+        assert!(super::check_skin_file(&from, &dir).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     #[test]

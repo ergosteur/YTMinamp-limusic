@@ -9,6 +9,15 @@ const MAX_ENTRY: u64 = 17 << 20;
 /// The most read out of one skin altogether: a classic skin is well under a megabyte unpacked.
 /// Bounds the work a skin of many entries at the per-entry limit can cause.
 const MAX_TOTAL: u64 = 64 << 20;
+/// The most a settings file (`region.txt` and the like) is read to: real ones are a few KiB.
+pub const MAX_TEXT: u64 = 256 << 10;
+/// The most files an installed skin may hold: a classic one has a few dozen.
+const MAX_ENTRIES: usize = 1000;
+/// What a Winamp 2 skin has no use for: programs, scripts, shortcuts and Winamp 3's compiled MAKI.
+const PROGRAMS: [&str; 24] = [
+    "exe", "dll", "scr", "com", "pif", "bat", "cmd", "msi", "vbs", "vbe", "js", "jse", "wsf", "hta",
+    "ps1", "jar", "sh", "lnk", "reg", "maki", "so", "dylib", "desktop", "appimage",
+];
 
 /// A `.wsz` is just a zip file. Real-world skins disagree on layout: some put every file at
 /// the zip root, others nest everything under a folder named after the skin (e.g. `Excel and
@@ -64,6 +73,42 @@ impl SkinArchive {
         file.take(limit + 1).read_to_end(&mut buf).ok()?;
         self.read_total += buf.len() as u64;
         (buf.len() as u64 <= limit).then_some(buf)
+    }
+
+    /// Read every file through, for [`check`](crate::check): each has to unpack, with its
+    /// checksum right, within the limits, and not be a program.
+    pub fn verify(&mut self) -> Result<(), Error> {
+        if self.archive.len() > MAX_ENTRIES {
+            return Err(Error::TooManyEntries);
+        }
+        let mut total = 0u64;
+        for i in 0..self.archive.len() {
+            // For the messages: printable, and short.
+            let name: String = self.archive.by_index_raw(i)?.name().chars().filter(|c| !c.is_control()).take(80).collect();
+            let corrupt = |reason: String| Error::CorruptEntry { name: name.clone(), reason };
+            let file = self.archive.by_index(i).map_err(|e| corrupt(e.to_string()))?;
+            if file.is_dir() {
+                continue;
+            }
+            // Windows drops trailing dots and spaces, so "a.exe." is a program too.
+            let base = name.rsplit(['/', '\\']).next().unwrap_or(&name).trim_end_matches(['.', ' ']).to_lowercase();
+            let extension = base.rsplit_once('.').map_or("", |(_, extension)| extension);
+            if PROGRAMS.contains(&extension) {
+                return Err(Error::Program { name });
+            }
+            let text = matches!(base.as_str(), "region.txt" | "viscolor.txt" | "pledit.txt");
+            let limit = if text { MAX_TEXT } else { MAX_ENTRY }.min(MAX_TOTAL - total);
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| corrupt(e.to_string()))?;
+            if bytes.len() as u64 > limit {
+                return Err(Error::OversizedEntry { name });
+            }
+            if bytes.starts_with(b"MZ") || bytes.starts_with(b"\x7fELF") {
+                return Err(Error::Program { name });
+            }
+            total += bytes.len() as u64;
+        }
+        Ok(())
     }
 
     /// Every basename present (lowercase), so callers can discover e.g. all `*.bmp` files

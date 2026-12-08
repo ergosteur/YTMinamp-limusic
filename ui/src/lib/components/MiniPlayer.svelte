@@ -16,19 +16,20 @@
 		NextIcon,
 		PlayIcon,
 		PauseIcon,
-		ShuffleIcon,
 		RepeatIcon,
 		RepeatOne01Icon,
 		ThumbsUpIcon,
 		ThumbsDownIcon,
-		MusicNote01Icon,
 		MaximizeScreenIcon,
 		Mic01Icon,
 		VolumeHighIcon,
 		VolumeMute02Icon,
 		MinimizeIcon,
-		ArrowExpand01Icon
+		ArrowExpand01Icon,
+		GoBackward15SecIcon,
+		GoForward15SecIcon
 	} from '@hugeicons/core-free-icons';
+	import LogoMark from './LogoMark.svelte';
 	import { fade } from 'svelte/transition';
 	import * as api from '$lib/api';
 	import {
@@ -36,14 +37,19 @@
 		commitVolume,
 		cycleRepeat,
 		dragVolume,
+		SKIP_SECS,
+		skipBy,
 		toggleMute,
 		toggleNowPlayingRating,
 		wheelVolume
 	} from '$lib/player.svelte';
 	import { thumb } from '$lib/thumb';
 	import LyricsView from './LyricsView.svelte';
+	import M3SeekWave from './M3SeekWave.svelte';
 	import Marquee from './Marquee.svelte';
 	import { t } from '$lib/i18n.svelte';
+	import LiveBadge from './LiveBadge.svelte';
+	import ShuffleMark from './ShuffleMark.svelte';
 
 	// Which of the two the right column is showing. Local, and reset when the widget is destroyed:
 	// nothing here is worth persisting. The queue is the default because it is the cheaper view —
@@ -52,7 +58,12 @@
 
 	const now = $derived(playback.now);
 	const shuffleOn = $derived(playback.queue.shuffle ?? false);
+	const dynamicOn = $derived(shuffleOn && !!playback.queue.dynamic);
+	const shuffleLabel = $derived(t(dynamicOn ? 'player.dynamic_shuffle' : 'player.shuffle'));
 	const repeat = $derived(playback.queue.repeat ?? 'off');
+	// A podcast episode (#500): the full layout's shuffle and repeat become the 15-second skips.
+	// No speed here, there is no room for its menu; the main window has it.
+	const episode = $derived(!!playback.now?.isEpisode);
 	// A local file has no YouTube identity, so there is nothing to like (see api.isLocalId).
 	const likeable = $derived(!!now && !api.isLocalId(now.videoId));
 
@@ -100,13 +111,15 @@
 	// Seek: hold the dragged value locally so incoming position ticks can't yank the thumb out
 	// from under the pointer; only invoke the seek on release.
 	let seekDrag = $state<number | null>(null);
-	const shownPosition = $derived(seekDrag ?? playback.position);
+	// Match the main player's tempo-adjusted timeline; retain track seconds for mpv seeks.
+	const shownPosition = $derived((seekDrag ?? playback.position) / playback.speed);
+	const shownDuration = $derived(playback.duration / playback.speed);
 
 	function onSeekInput(e: Event) {
-		seekDrag = Number((e.target as HTMLInputElement).value);
+		seekDrag = Number((e.target as HTMLInputElement).value) * playback.speed;
 	}
 	function onSeekCommit(e: Event) {
-		const v = Number((e.target as HTMLInputElement).value);
+		const v = Number((e.target as HTMLInputElement).value) * playback.speed;
 		playback.position = v;
 		seekDrag = null;
 		api.seek(v);
@@ -139,10 +152,10 @@
 				/>
 			{:else}
 				<div
-					class="pointer-events-none absolute inset-y-0 left-0 flex w-[88px] items-center justify-center bg-muted text-muted-foreground/50"
+					class="pointer-events-none absolute inset-y-0 left-0 flex w-[88px] items-center justify-center bg-muted text-muted-foreground/20"
 					style="mask-image:linear-gradient(to right,#000 0,#000 65%,transparent 100%);-webkit-mask-image:linear-gradient(to right,#000 0,#000 65%,transparent 100%)"
 				>
-					<HugeiconsIcon icon={MusicNote01Icon} class="h-6 w-6" />
+					<LogoMark class="size-3/4" />
 				</div>
 			{/if}
 		{/key}
@@ -212,10 +225,12 @@
 		<!-- Position, as a line along the bottom edge. Display only: a slider this thin is a target
 		     nobody hits, and seeking is one click away in the full layout. scaleX rather than width,
 		     so a position tick repaints the line without laying anything out. -->
-		<div
-			class="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 origin-left bg-primary"
-			style="transform:scaleX({progress})"
-		></div>
+		{#if !now?.live}
+			<div
+				class="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 origin-left bg-primary"
+				style="transform:scaleX({progress})"
+			></div>
+		{/if}
 	{:else}
 		<!-- Cover art under the left half, masked so it dissolves into the card instead of ending on a
 		     seam. Keyed so a track change cross-fades. -->
@@ -242,7 +257,7 @@
 		     window, so its reply lands nowhere — the rejection is swallowed rather than left dangling.
 		     Compact has no shade over its cover, so the button brings its own. -->
 		<button
-			class="absolute left-2 top-2 z-10 flex size-6 cursor-pointer items-center justify-center rounded-md text-white/60 opacity-0 transition hover:bg-white/15 hover:text-white focus-visible:opacity-100 group-hover:opacity-100 {compact
+			class="absolute left-2 top-2 z-10 flex size-6 cursor-pointer items-center justify-center rounded-md text-white/60 opacity-0 transition hover:bg-white/15 hover:text-white focus-visible:shown group-hover:shown {compact
 				? 'bg-black/40'
 				: ''}"
 			onclick={() => api.closeMini().catch(() => {})}
@@ -353,17 +368,34 @@
 				<button class={artBtn} onclick={() => api.prevTrack()} aria-label={t('a11y.previous')}>
 					<HugeiconsIcon icon={PreviousIcon} class="h-4 w-4" />
 				</button>
-				<input
-					type="range"
-					class="range on-art min-w-0 flex-1"
-					style="--pct:{playback.duration ? (shownPosition / playback.duration) * 100 : 0}%"
-					min="0"
-					max={playback.duration || 0}
-					value={shownPosition}
-					oninput={onSeekInput}
-					onchange={onSeekCommit}
-					aria-label={t('a11y.seek')}
-				/>
+				{#if now?.live}
+					<div class="flex h-4 min-w-0 flex-1 items-center justify-center">
+						<LiveBadge onArt />
+					</div>
+				{:else}
+					<div
+						class="m3-seek on-art relative flex min-w-0 flex-1 items-center"
+						style="--pct:{shownDuration ? (shownPosition / shownDuration) * 100 : 0}%"
+					>
+						<M3SeekWave
+							pct={shownDuration > 0 ? Math.min(1, Math.max(0, shownPosition / shownDuration)) : 0}
+							paused={playback.paused}
+							duration={shownDuration}
+							dragging={seekDrag !== null}
+						/>
+						<input
+							type="range"
+							class="range on-art min-w-0 flex-1"
+							style="--pct:{shownDuration ? (shownPosition / shownDuration) * 100 : 0}%"
+							min="0"
+							max={shownDuration || 0}
+							value={shownPosition}
+							oninput={onSeekInput}
+							onchange={onSeekCommit}
+							aria-label={t('a11y.seek')}
+						/>
+					</div>
+				{/if}
 				<button class={artBtn} onclick={() => api.nextTrack()} aria-label={t('a11y.next')}>
 					<HugeiconsIcon icon={NextIcon} class="h-4 w-4" />
 				</button>
@@ -404,9 +436,9 @@
 							/>
 						{:else}
 							<div
-								class="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-muted text-muted-foreground/50"
+								class="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-muted text-muted-foreground/20"
 							>
-								<HugeiconsIcon icon={MusicNote01Icon} class="h-3 w-3" />
+								<LogoMark class="size-3/4" />
 							</div>
 						{/if}
 						<span class="truncate text-xs">{item.title}</span>
@@ -420,14 +452,26 @@
 			<!-- The lyrics toggle rides the transport row absolutely rather than in a header of its
 			     own: at 180px tall, a row for it would cost the queue a track and a half. -->
 			<div class="relative flex shrink-0 items-center justify-center gap-2.5">
-				<button
-					class="{panelBtn} {shuffleOn ? 'text-primary' : 'text-muted-foreground'}"
-					onclick={() => api.toggleShuffle()}
-					aria-label={t('player.shuffle')}
-					aria-pressed={shuffleOn}
-				>
-					<HugeiconsIcon icon={ShuffleIcon} class="h-4 w-4" />
-				</button>
+				{#if episode}
+					<button
+						class={panelBtn}
+						onclick={() => skipBy(-SKIP_SECS)}
+						aria-label={t('player.skip_back', { seconds: SKIP_SECS })}
+						title={t('player.skip_back', { seconds: SKIP_SECS })}
+					>
+						<HugeiconsIcon icon={GoBackward15SecIcon} class="h-4 w-4" />
+					</button>
+				{:else}
+					<button
+						class="{panelBtn} {shuffleOn ? 'text-primary' : 'text-muted-foreground'}"
+						onclick={() => api.toggleShuffle()}
+						aria-label={shuffleLabel}
+						title={shuffleLabel}
+						aria-pressed={shuffleOn}
+					>
+						<ShuffleMark dynamic={dynamicOn} class="h-4 w-4" />
+					</button>
+				{/if}
 				<button
 					class="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/80"
 					onclick={() => api.togglePause()}
@@ -437,21 +481,32 @@
 					     altIcon/showAlt — a ternary on `icon` would never repaint. -->
 					<HugeiconsIcon icon={PauseIcon} altIcon={PlayIcon} showAlt={playback.paused} class="h-4 w-4" />
 				</button>
-				<button
-					class="{panelBtn} {repeat !== 'off' ? 'text-primary' : 'text-muted-foreground'}"
-					onclick={cycleRepeat}
-					aria-label={t('player.repeat_state', {
-						state: repeat === 'off' ? t('player.repeat_off') : repeat === 'one' ? t('player.repeat_one') : t('player.repeat_all')
-					})}
-					aria-pressed={repeat !== 'off'}
-				>
-					<HugeiconsIcon
-						icon={RepeatIcon}
-						altIcon={RepeatOne01Icon}
-						showAlt={repeat === 'one'}
-						class="h-4 w-4"
-					/>
-				</button>
+				{#if episode}
+					<button
+						class={panelBtn}
+						onclick={() => skipBy(SKIP_SECS)}
+						aria-label={t('player.skip_forward', { seconds: SKIP_SECS })}
+						title={t('player.skip_forward', { seconds: SKIP_SECS })}
+					>
+						<HugeiconsIcon icon={GoForward15SecIcon} class="h-4 w-4" />
+					</button>
+				{:else}
+					<button
+						class="{panelBtn} {repeat !== 'off' ? 'text-primary' : 'text-muted-foreground'}"
+						onclick={cycleRepeat}
+						aria-label={t('player.repeat_state', {
+							state: repeat === 'off' ? t('player.repeat_off') : repeat === 'one' ? t('player.repeat_one') : t('player.repeat_all')
+						})}
+						aria-pressed={repeat !== 'off'}
+					>
+						<HugeiconsIcon
+							icon={RepeatIcon}
+							altIcon={RepeatOne01Icon}
+							showAlt={repeat === 'one'}
+							class="h-4 w-4"
+						/>
+					</button>
+				{/if}
 				<button
 					class="{panelBtn} absolute right-0 {tab === 'lyrics'
 						? 'text-primary'

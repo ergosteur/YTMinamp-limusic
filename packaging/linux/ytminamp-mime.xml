@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Winamp 2.x skins, which the system otherwise knows only as zip files. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-winamp-skin">
+    <comment>Winamp skin</comment>
+    <sub-class-of type="application/zip"/>
+    <alias type="interface/x-winamp-skin"/>
+    <generic-icon name="package-x-generic"/>
+    <glob pattern="*.wsz"/>
+  </mime-type>
+</mime-info>

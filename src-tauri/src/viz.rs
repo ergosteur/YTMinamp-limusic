@@ -3,17 +3,19 @@
 //!
 //! libmpv hands out no samples, but its audio runs through ffmpeg's filter graph, and a filter's
 //! measurements reach us as frame metadata (mpv's `af-metadata/<label>` property). So the first
-//! time the Winamp window opens, [`start`] appends two labelled filters to the player's chain and
-//! leaves them there until the app quits, so going back and forth between Winamp mode and the full
-//! window never rebuilds the chain (the one moment audio can hiccup) and the EQ keeps sounding the
-//! same in both:
+//! time the Winamp window opens, [`start`] appends two labelled filters to the player's chain. The
+//! EQ stays there until the app quits, so it keeps sounding the same in Winamp mode and the full
+//! window. The analysis filter is there only while something shows its levels, the analyzer or
+//! MilkDrop: it costs far more than the EQ, so it comes out when the analyzer is turned off or the
+//! Winamp window closes, which rebuilds the chain (the one moment audio can hiccup):
 //!
 //! - `@eq`: Winamp's ten bands (`equalizer`) and preamp (`volume`), retuned live through mpv's
 //!   `af-command` as the sliders move;
 //! - `@viz`: splits off a mono copy, band-passes it once per analyzer bar, merges the bands back as
 //!   extra channels for `astats` to measure, and drops them again. The audio itself passes through
-//!   untouched. Same on every OS, and only this app's audio, no OS capture. Read only while the
-//!   Winamp window is open; it costs about 7% of one core (`astats` over 21 channels).
+//!   untouched. Same on every OS, and only this app's audio, no OS capture. It costs about 3% of
+//!   one core on a recent desktop CPU and a quarter of one on an older server one, nearly all of
+//!   it `astats`' RMS over 21 channels.
 //!
 //! The 19 bands sit on the 19 bars Winamp draws (75 columns in fours, Webamp's mostly-logarithmic
 //! column mapping), and each band's level is scaled to what Winamp's own FFT (Nullsoft
@@ -29,7 +31,7 @@
 //! levels, and the UI falls back to test patterns.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -132,19 +134,42 @@ impl Eq {
 
 /// The filters went into the chain: from the first Winamp window of the session to its end.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// The analysis filter is in the chain with the EQ (only while something shows its levels: it is
+/// nearly all of the chain's cost, up to a quarter of a core on an older CPU). Held while the chain is
+/// changed or retuned, so an EQ retune and the analysis filter coming or going don't cross.
+static ANALYSING: Mutex<bool> = Mutex::new(false);
 /// The Winamp window is open: the analyzer data is read and sent only then.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The analyzer is showing (its right-click menu's "Spectrum analyser", not "Off"). Off, with no
+/// MilkDrop window either, nothing is read from mpv or sent and the analysis filter comes out.
+static ANALYZER: AtomicBool = AtomicBool::new(true);
+/// The analyzer's refresh rate as a divisor of [`FRAME`]'s: 1 full, 2 half, 4 quarter, 8 eighth
+/// (its right-click menu's "Refresh rate", winamp.json's `vizRefresh`). Every frame of a window
+/// costs WebKitGTK about the same however little of it changes, so a slower analyzer saves CPU.
+static REFRESH: AtomicU32 = AtomicU32::new(1);
+
+/// What the analyzer shows and how often: whether it's on, and its refresh rate's divisor.
+pub fn set_display(analyzer: bool, refresh: u32) {
+    ANALYZER.store(analyzer, Ordering::Relaxed);
+    REFRESH.store(refresh.clamp(1, 8), Ordering::Relaxed);
+}
 static EQ: Mutex<Option<Eq>> = Mutex::new(None);
 /// The last retune failed (nothing playing yet: mpv has no audio chain to command). Logged once
 /// when it starts failing, not on every resend.
 static EQ_FAILING: AtomicBool = AtomicBool::new(false);
 
 /// The Winamp window opened. The first time, the filters go into the player's chain (with the
-/// remembered EQ) and the thread that drives them starts; they stay for the rest of the session.
+/// remembered EQ) and the thread that drives them starts; the EQ stays for the rest of the
+/// session, the analysis filter only while something shows its levels.
 /// Never fails loudly: no filters just means no EQ and no levels.
 pub fn start(app: &AppHandle) {
     ACTIVE.store(true, Ordering::SeqCst);
-    set_linear(crate::winamp::ui_prefs(app).get("vizLevels").and_then(|v| v.as_str()) == Some("linear"));
+    let prefs = crate::winamp::ui_prefs(app);
+    set_linear(prefs.get("vizLevels").and_then(|v| v.as_str()) == Some("linear"));
+    set_display(
+        prefs.get("visMode").and_then(|v| v.as_str()) != Some("off"),
+        prefs.get("vizRefresh").and_then(serde_json::Value::as_u64).map_or(1, |n| n as u32),
+    );
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -156,15 +181,20 @@ pub fn start(app: &AppHandle) {
         eq.clone().unwrap_or_default()
     };
     let state = app.state::<Arc<crate::state::AppState>>();
-    if let Err(e) = state.player.set_extra_af(Some(&format!("{},{}", eq_filter(&eq), filter()))) {
+    let mut analysing = ANALYSING.lock().unwrap();
+    let wanted = wanted(app);
+    if let Err(e) = state.player.set_extra_af(Some(&chain(&eq, wanted))) {
         tracing::warn!(error = %e, "winamp: mpv refused the EQ/analysis filters, no EQ or spectrum");
         return;
     }
+    *analysing = wanted;
+    drop(analysing);
     let app = app.clone();
     let _ = std::thread::Builder::new().name("winamp-viz".into()).spawn(move || run(&app));
 }
 
-/// The Winamp window closed: stop reading the analyzer. The filters, EQ included, stay.
+/// The Winamp window closed: stop reading the analyzer. The EQ stays; the analysis filter goes
+/// unless MilkDrop is still showing it.
 pub fn stop(_app: &AppHandle) {
     ACTIVE.store(false, Ordering::SeqCst);
 }
@@ -179,17 +209,45 @@ pub fn set_eq(app: &AppHandle, eq: Eq) {
 
 fn apply_eq(app: &AppHandle, eq: &Eq) {
     let player = &app.state::<Arc<crate::state::AppState>>().player;
+    let analysing = ANALYSING.lock().unwrap();
     let (preamp, bands) = eq.gains();
     let mut result = player.af_command("eq", "volume", &format!("{preamp:.4}"), "volume@pre");
     for (i, g) in bands.iter().enumerate() {
         result = result.and(player.af_command("eq", "g", &format!("{g:.2}"), &format!("equalizer@b{i}")));
     }
+    // The other crossfade deck takes it from here when its chain is next rebuilt.
+    player.note_extra_af(&chain(eq, *analysing));
     match result {
         Err(e) if !EQ_FAILING.swap(true, Ordering::Relaxed) => {
             tracing::debug!(error = %e, "winamp eq: retune failed (nothing playing yet?); quiet until it works again")
         }
         Err(_) => {}
         Ok(()) => EQ_FAILING.store(false, Ordering::Relaxed),
+    }
+}
+
+/// Whether anything shows the levels: the Winamp window's analyzer, or MilkDrop.
+fn wanted(app: &AppHandle) -> bool {
+    ACTIVE.load(Ordering::SeqCst) && (ANALYZER.load(Ordering::Relaxed) || app.get_webview_window(MILKDROP).is_some())
+}
+
+/// What goes on the end of the player's chain: the EQ, then the analysis filter if `analysing`.
+fn chain(eq: &Eq, analysing: bool) -> String {
+    if analysing { format!("{},{}", eq_filter(eq), filter()) } else { eq_filter(eq) }
+}
+
+/// Put the analysis filter in or take it out, to match `wanted`. The chain is rebuilt, so only
+/// when that changes (the analyzer turned on or off, MilkDrop opened or closed, the Winamp window
+/// opened or closed).
+fn reconcile(app: &AppHandle, wanted: bool) {
+    let mut analysing = ANALYSING.lock().unwrap();
+    if *analysing == wanted {
+        return;
+    }
+    let eq = EQ.lock().unwrap().clone().unwrap_or_default();
+    match app.state::<Arc<crate::state::AppState>>().player.set_extra_af(Some(&chain(&eq, wanted))) {
+        Ok(()) => *analysing = wanted,
+        Err(e) => tracing::warn!(error = %e, wanted, "winamp: changing the analysis filter failed"),
     }
 }
 
@@ -299,16 +357,22 @@ fn run(app: &AppHandle) {
     let mut last_eq = Instant::now();
     let mut sent_silence = false;
     let mut last_emit = Instant::now();
+    let mut tick: u32 = 0;
     loop {
         std::thread::sleep(FRAME);
         let now = Instant::now();
         if now.duration_since(last_eq) >= EQ_RESEND {
             last_eq = now;
-            if let Some(eq) = EQ.lock().unwrap().clone() {
+            let eq = EQ.lock().unwrap().clone();
+            if let Some(eq) = eq {
                 apply_eq(app, &eq);
             }
         }
-        if !ACTIVE.load(Ordering::SeqCst) {
+        let milkdrop = app.get_webview_window(MILKDROP).is_some();
+        let analyzer = ANALYZER.load(Ordering::Relaxed);
+        let wanted = ACTIVE.load(Ordering::SeqCst) && (analyzer || milkdrop);
+        reconcile(app, wanted);
+        if !wanted {
             queue.clear();
             last_raw.clear();
             continue;
@@ -332,12 +396,16 @@ fn run(app: &AppHandle) {
         // Silence again: the bars already fell, so a heartbeat keeps the feed fresh for the page
         // (testPattern.js), instead of sixty identical frames a second.
         let silent = shown.iter().all(Option::is_none);
-        if !silent || !sent_silence || now.duration_since(last_emit) >= SILENCE_HEARTBEAT {
+        // Every `REFRESH`th frame only: the page draws at that rate, so the rest would be sent
+        // for nothing (each send is a script run in the page).
+        tick = tick.wrapping_add(1);
+        let due = tick % REFRESH.load(Ordering::Relaxed) == 0;
+        if analyzer && due && (!silent || !sent_silence || now.duration_since(last_emit) >= SILENCE_HEARTBEAT) {
             let _ = app.emit_to(crate::winamp::LABEL, EVENT, columns(&shown));
             sent_silence = silent;
             last_emit = now;
         }
-        if app.get_webview_window(MILKDROP).is_some() {
+        if milkdrop {
             let elapsed = now.duration_since(last_frame).as_secs_f64();
             let _ = app.emit_to(MILKDROP, WAVE_EVENT, wave(&shown, &mut phases, elapsed));
         }

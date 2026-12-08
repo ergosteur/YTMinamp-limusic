@@ -5,7 +5,6 @@
 		NextIcon,
 		PlayIcon,
 		PauseIcon,
-		ShuffleIcon,
 		RepeatIcon,
 		RepeatOne01Icon,
 		Queue01Icon,
@@ -16,11 +15,13 @@
 		FavouriteIcon,
 		Add01Icon,
 		InfinityIcon,
-		MinimizeScreenIcon,
-		MusicNote01Icon,
 		ArrowUp01Icon,
-		ArrowDown01Icon
+		ArrowDown01Icon,
+		PreferenceVerticalIcon,
+		GoBackward15SecIcon,
+		GoForward15SecIcon
 	} from '@hugeicons/core-free-icons';
+	import LogoMark from './LogoMark.svelte';
 	import { fade } from 'svelte/transition';
 	import { goto } from '$app/navigation';
 	import { Button } from '$lib/components/ui/button';
@@ -32,16 +33,26 @@
 		cycleRepeat,
 		dragVolume,
 		openAddToPlaylist,
-		openMiniPlayer,
+		SKIP_SECS,
+		skipBy,
 		toggleMute,
 		toggleNowPlayingRating,
+		ui,
 		wheelVolume
 	} from '$lib/player.svelte';
 	import { thumb } from '$lib/thumb';
+	import { appearance } from '$lib/theme.svelte';
 	import ArtistLine from './ArtistLine.svelte';
+	import M3SeekWave from './M3SeekWave.svelte';
 	import Marquee from './Marquee.svelte';
+	import SpeedPicker from './SpeedPicker.svelte';
 	import TrackMenu from './TrackMenu.svelte';
-	import { t } from '$lib/i18n.svelte';
+	import DevicePicker from './DevicePicker.svelte';
+	import { link } from '$lib/link.svelte';
+	import { currentLocale, t } from '$lib/i18n.svelte';
+	import LiveBadge from './LiveBadge.svelte';
+	import ShuffleMark from './ShuffleMark.svelte';
+	import { SuggestedIcon } from '$lib/shuffleIcons';
 
 	let {
 		onToggleQueue,
@@ -79,7 +90,16 @@
 	};
 
 	const shuffleOn = $derived(playback.queue.shuffle ?? false);
+	const dynamicOn = $derived(shuffleOn && !!playback.queue.dynamic);
+	const shuffleLabel = $derived(t(dynamicOn ? 'player.dynamic_shuffle' : 'player.shuffle'));
+	// Lit like shuffle while any effect is on: a speed set last week and forgotten is the case to
+	// catch, since the song then just sounds wrong.
+	const effectsOn = $derived(
+		playback.speed !== 1 || playback.semitones !== 0 || playback.reverb.enabled
+	);
 	const repeat = $derived(playback.queue.repeat ?? 'off');
+	// A podcast episode trades shuffle for speed and gets the 15-second skips either side of play.
+	const episode = $derived(!!playback.now?.isEpisode);
 
 	// The current track was appended by autoplay → show the subtle ∞ badge next to the title.
 	// Matched against the now-playing videoId so a transient queue/now-playing mismatch (mid
@@ -87,6 +107,11 @@
 	const autoplayTrack = $derived.by(() => {
 		const cur = playback.queue.items[playback.queue.currentIndex];
 		return !!cur?.autoplay && cur.video_id === playback.now?.videoId;
+	});
+	// Same, for a track dynamic shuffle lined up.
+	const suggestedTrack = $derived.by(() => {
+		const cur = playback.queue.items[playback.queue.currentIndex];
+		return !!cur?.suggested && cur.video_id === playback.now?.videoId;
 	});
 
 	// The ⋮ menu needs the full SongItem — NowPlaying carries no album_id. Take it from the queue
@@ -105,13 +130,18 @@
 	// Seek: while dragging, hold a local value so incoming mpv position ticks can't yank the thumb
 	// back under the pointer; only invoke the (expensive) seek on release.
 	let seekDrag = $state<number | null>(null);
-	const shownPosition = $derived(seekDrag ?? playback.position);
+	// Display playback seconds at the selected tempo; mpv seeks still take track seconds.
+	const shownPosition = $derived((seekDrag ?? playback.position) / playback.speed);
+	const shownDuration = $derived(playback.duration / playback.speed);
+	const seekPct = $derived(
+		shownDuration > 0 ? Math.min(1, Math.max(0, shownPosition / shownDuration)) : 0
+	);
 
 	function onSeekInput(e: Event) {
-		seekDrag = Number((e.target as HTMLInputElement).value);
+		seekDrag = Number((e.target as HTMLInputElement).value) * playback.speed;
 	}
 	function onSeekCommit(e: Event) {
-		const v = Number((e.target as HTMLInputElement).value);
+		const v = Number((e.target as HTMLInputElement).value) * playback.speed;
 		playback.position = v;
 		seekDrag = null;
 		api.seek(v);
@@ -119,6 +149,10 @@
 
 	const onVolume = (e: Event) => dragVolume(Number((e.target as HTMLInputElement).value));
 	const onVolumeCommit = (e: Event) => commitVolume(Number((e.target as HTMLInputElement).value));
+	// "60 %": the number in the locale's digits, then a space the line can't break at (#609).
+	const volumePct = $derived(
+		`${new Intl.NumberFormat(currentLocale.id).format(Math.round(playback.volume))}\u00a0%`
+	);
 
 	const isControl = (t: EventTarget | null) =>
 		!!(t as HTMLElement | null)?.closest?.('button, a, input, [role="button"]');
@@ -131,8 +165,9 @@
 	// Anywhere on the bar that isn't a control opens (or closes) the now-playing view: the bar is
 	// what's left of it once it's minimised, so it's the way back in. Deliberately no pointer
 	// cursor, because this is the whole bar, not a button, and every real button keeps its own click.
+	// Settings can switch it off for whoever keeps tripping it on a missed control.
 	function onBarClick(e: MouseEvent) {
-		if (pressedControl || isControl(e.target)) return;
+		if (!appearance.emptyClickTogglesPlayer || pressedControl || isControl(e.target)) return;
 		np.open = !np.open;
 	}
 </script>
@@ -141,6 +176,8 @@
      stays a plain region rather than becoming a focusable control wrapping every other control. -->
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
 <footer
+	data-player-bar
+	data-playing={playback.paused ? 'false' : 'true'}
 	onpointerdown={(e) => (pressedControl = isControl(e.target))}
 	onclick={onBarClick}
 	class="flex items-center gap-2 border-t bg-card px-2 py-2.5 sm:gap-4 sm:px-4 sm:py-3"
@@ -151,6 +188,7 @@
 		{#key playback.now?.videoId}
 			{#if playback.now?.thumbnail}
 				<img
+					data-player-art
 					src={thumb(playback.now.thumbnail, 120)}
 					alt=""
 					style="max-width:none"
@@ -159,9 +197,10 @@
 				/>
 			{:else}
 				<div
-					class="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground/50"
+					data-player-art
+					class="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground/20"
 				>
-					<HugeiconsIcon icon={MusicNote01Icon} class="h-5 w-5" />
+					<LogoMark class="size-3/4" />
 				</div>
 			{/if}
 		{/key}
@@ -195,6 +234,14 @@
 						in:fade={{ duration: 200 }}
 					>
 						<HugeiconsIcon icon={InfinityIcon} class="h-3.5 w-3.5" />
+					</span>
+				{:else if suggestedTrack}
+					<span
+						class="shrink-0 text-primary"
+						title={t('player.suggested')}
+						in:fade={{ duration: 200 }}
+					>
+						<HugeiconsIcon icon={SuggestedIcon} class="h-3 w-3" />
 					</span>
 				{/if}
 			</div>
@@ -272,24 +319,42 @@
 	<!-- Transport -->
 	<div class="flex flex-[1.5] flex-col items-center gap-1">
 		<div class="flex items-center gap-1">
-			<Button
-				variant="ghost"
-				size="icon-sm"
-				onclick={() => api.toggleShuffle()}
-				aria-label={t('player.shuffle')}
-				aria-pressed={shuffleOn}
-			>
-				<HugeiconsIcon
-					icon={ShuffleIcon}
-					class="h-4 w-4 {shuffleOn ? 'text-primary' : 'text-muted-foreground'}"
+			{#if episode}
+				<SpeedPicker
+					class="inline-flex h-8 min-w-8 items-center justify-center rounded-4xl px-0.5 text-xs hover:bg-muted dark:hover:bg-muted/50 aria-expanded:bg-muted"
 				/>
-			</Button>
+			{:else}
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					onclick={() => api.toggleShuffle()}
+					aria-label={shuffleLabel}
+					title={shuffleLabel}
+					aria-pressed={shuffleOn}
+				>
+					<ShuffleMark
+						dynamic={dynamicOn}
+						class="h-4 w-4 {shuffleOn ? 'text-primary' : 'text-muted-foreground'}"
+					/>
+				</Button>
+			{/if}
 			<Button variant="ghost" size="icon-sm" onclick={() => api.prevTrack()} aria-label={t('player.previous')}>
 				<HugeiconsIcon icon={PreviousIcon} class="h-5 w-5" />
 			</Button>
+			{#if episode}
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					onclick={() => skipBy(-SKIP_SECS)}
+					aria-label={t('player.skip_back', { seconds: SKIP_SECS })}
+				>
+					<HugeiconsIcon icon={GoBackward15SecIcon} class="h-5 w-5" />
+				</Button>
+			{/if}
 			<Button
 				variant="default"
 				size="icon"
+				data-play-button
 				class="rounded-full"
 				onclick={() => api.togglePause()}
 				aria-label={playback.paused ? t('player.play') : t('player.pause')}
@@ -303,6 +368,16 @@
 				class="h-5 w-5"
 			/>
 			</Button>
+			{#if episode}
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					onclick={() => skipBy(SKIP_SECS)}
+					aria-label={t('player.skip_forward', { seconds: SKIP_SECS })}
+				>
+					<HugeiconsIcon icon={GoForward15SecIcon} class="h-5 w-5" />
+				</Button>
+			{/if}
 			<Button variant="ghost" size="icon-sm" onclick={() => api.nextTrack()} aria-label={t('player.next')}>
 				<HugeiconsIcon icon={NextIcon} class="h-5 w-5" />
 			</Button>
@@ -324,29 +399,49 @@
 				/>
 			</Button>
 		</div>
-		<div class="flex w-full max-w-md items-center gap-2 text-xs text-muted-foreground">
-			<!-- Fixed slots, or the seek bar twitches as the position ticks: DM Sans has no tabular
-			     figures, so `tabular-nums` does nothing there (#463). -->
-			<span class="min-w-[5ch] text-right tabular-nums">{fmt(shownPosition)}</span>
-			<input
-				type="range"
-				class="range flex-1"
-				style="--pct:{playback.duration ? (shownPosition / playback.duration) * 100 : 0}%"
-				min="0"
-				max={playback.duration || 0}
-				value={shownPosition}
-				oninput={onSeekInput}
-				onchange={onSeekCommit}
-				aria-label={t('player.seek')}
-			/>
-			<span class="min-w-[5ch] tabular-nums">{fmt(playback.duration)}</span>
-		</div>
+		{#if playback.now?.live}
+			<!-- Same height as the seek row below, so the transport doesn't move when a broadcast
+			     starts or ends. -->
+			<div class="flex h-4 w-full max-w-md items-center justify-center">
+				<LiveBadge />
+			</div>
+		{:else}
+			<div class="flex w-full max-w-md items-center gap-2 text-xs text-muted-foreground">
+				<!-- Fixed slots, or the seek bar twitches as the position ticks: DM Sans has no tabular
+				     figures, so `tabular-nums` does nothing there (#463). -->
+				<span class="min-w-[5ch] text-right tabular-nums">{fmt(shownPosition)}</span>
+				<div
+					class="m3-seek relative flex flex-1 items-center"
+					style="--pct:{seekPct * 100}%"
+				>
+					<M3SeekWave
+						pct={seekPct}
+						paused={playback.paused}
+						duration={shownDuration}
+						dragging={seekDrag !== null}
+					/>
+					<input
+						type="range"
+						class="range w-full flex-1"
+						style="--pct:{seekPct * 100}%"
+						min="0"
+						max={shownDuration || 0}
+						value={shownPosition}
+						oninput={onSeekInput}
+						onchange={onSeekCommit}
+						aria-label={t('player.seek')}
+					/>
+				</div>
+				<span class="min-w-[5ch] tabular-nums">{fmt(shownDuration)}</span>
+			</div>
+		{/if}
 	</div>
 
 	<!-- Volume + queue -->
 	<div class="flex flex-1 items-center justify-end gap-2">
-		<!-- Volume is the first control to drop on a narrow window (OS volume still works). -->
-		<div class="hidden items-center gap-1 md:flex">
+		<!-- Volume is the first control to drop on a narrow window (OS volume still works). It is
+		     this desktop's, so it goes while the bar controls a linked device. -->
+		<div class="group/vol relative hidden items-center gap-1 {link.remote ? '' : 'md:flex'}">
 			<Button
 				variant="ghost"
 				size="icon-sm"
@@ -373,20 +468,48 @@
 				onchange={onVolumeCommit}
 				onwheel={wheelVolume}
 				aria-label={t('player.volume')}
+				aria-valuetext={volumePct}
 			/>
+			<!-- The level as a number while the slider is in use (#609), hidden the rest of the time so
+			     the bar stays quiet. Out of the flow, left of the speaker where the bar is empty: a
+			     reserved width left a gap before the buttons, and one that opens on hover would slide
+			     the slider out from under the pointer. -->
+			<span
+				class="pointer-events-none invisible absolute end-full me-1 whitespace-nowrap text-xs text-muted-foreground tabular-nums group-hover/vol:visible group-focus-within/vol:visible"
+				aria-hidden="true">{volumePct}</span
+			>
 		</div>
 		<!-- One cluster, so they sit tighter to each other than to the volume slider. -->
 		<div class="flex items-center gap-0.5">
-			<Button variant="ghost" size="icon-sm" onclick={openMiniPlayer} aria-label={t('player.mini_player')}>
-				<HugeiconsIcon icon={MinimizeScreenIcon} class="h-5 w-5" />
+			{#if link.status !== 'off'}<DevicePicker />{/if}
+			<!-- Speed, pitch and reverb are this desktop's player's; hidden while it controls a linked device. -->
+			{#if !link.remote}
+			<Button
+				variant={ui.tempoPitchOpen ? 'secondary' : 'ghost'}
+				size="icon-sm"
+				onclick={() => (ui.tempoPitchOpen = !ui.tempoPitchOpen)}
+				aria-label={t('dialogs.tempo_pitch.title')}
+				aria-expanded={ui.tempoPitchOpen}
+			>
+				<HugeiconsIcon
+					icon={PreferenceVerticalIcon}
+					class="h-5 w-5 {effectsOn ? 'text-primary' : ''}"
+				/>
 			</Button>
+			{/if}
 			<Button
 				variant={lyricsOpen ? 'secondary' : 'ghost'}
 				size="icon-sm"
+				class="relative"
 				onclick={onToggleLyrics}
 				aria-label={t('player.lyrics')}
+				title={playback.karaoke ? t('karaoke.lyrics_hint') : undefined}
 			>
 				<HugeiconsIcon icon={Mic01Icon} class="h-5 w-5" />
+				<!-- Karaoke's switch is in the lyrics footer; the dot says it's on, and where. -->
+				{#if playback.karaoke}
+					<span class="absolute right-1 top-1 size-1.5 rounded-full bg-primary" aria-hidden="true"></span>
+				{/if}
 			</Button>
 			<!-- A local file has no YouTube comment thread to open. -->
 			{#if playback.now && !api.isLocalId(playback.now.videoId)}

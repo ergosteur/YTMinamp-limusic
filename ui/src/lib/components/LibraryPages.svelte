@@ -153,10 +153,10 @@
 	/* Limusic's sidebar, as it is, less three things that are Limusic's window's: its wordmark (the
 	   frame's title says what this is), its light/dark switch (the skin decides that here, and the
 	   switch would flip Limusic's own window too) and Settings (its dialog lives in Limusic's
-	   window; Options ▸ Preferences opens it). By position in Sidebar.svelte (checked by
-	   ytminamp-chrome.check.ts). */
+	   window; Options ▸ Preferences opens it). By position in Sidebar.svelte, the switch being the
+	   second-to-last button of the first row, before Discord (checked by ytminamp-chrome.check.ts). */
 	.library-pages > div > :global(aside > div:first-child > span:first-child),
-	.library-pages > div > :global(aside > div:first-child > div > button:last-child),
+	.library-pages > div > :global(aside > div:first-child > div > button:nth-last-of-type(2)),
 	.library-pages > div > :global(aside > nav > button) {
 		display: none !important;
 	}

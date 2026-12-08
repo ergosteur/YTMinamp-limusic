@@ -6,6 +6,9 @@
 
 use std::collections::HashMap;
 
+/// The most points kept for one window: real shapes take a few dozen, and the UI walks them all.
+const MAX_POINTS: usize = 10_000;
+
 #[derive(Debug, Clone, Default)]
 pub struct Region {
     pub normal: Vec<Vec<(i32, i32)>>,
@@ -36,6 +39,7 @@ pub fn parse(text: &str) -> Region {
                     let (x, y) = pair.split_once(',')?;
                     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
                 })
+                .take(MAX_POINTS)
                 .collect();
         }
     }
@@ -43,7 +47,8 @@ pub fn parse(text: &str) -> Region {
     let group = |nums: &[usize], pts: &[(i32, i32)]| -> Vec<Vec<(i32, i32)>> {
         let mut polygons = Vec::new();
         let mut idx = 0usize;
-        for &n in nums {
+        // No more polygons than points: empty ones would be kept for as long as counts go on.
+        for &n in nums.iter().filter(|&&n| n > 0) {
             let Some(end) = idx.checked_add(n) else { break };
             match pts.get(idx..end) {
                 Some(slice) => polygons.push(slice.to_vec()),

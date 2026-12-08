@@ -65,8 +65,10 @@ export function analyzerMoving(columns) {
  * @param {[number, number, number][] | null} skinColors the skin's viscolor.txt
  * @param {ArrayLike<number> | null} columns latest 75 analyzer columns, or null for silence
  * @param {boolean} [frozen] paused: the last frame again, bars and peaks held where they were
+ * @param {number} [steps] 60 fps frames since the last draw: falloff and peaks move that many,
+ *   so a lower refresh rate draws fewer frames, not slower bars
  */
-export function drawAnalyzer(ctx, skinColors, columns, frozen = false) {
+export function drawAnalyzer(ctx, skinColors, columns, frozen = false, steps = 1) {
 	if (frozen && box) {
 		ctx.drawImage(box, VIS_POS.x, VIS_POS.y);
 		return;
@@ -91,6 +93,24 @@ export function drawAnalyzer(ctx, skinColors, columns, frozen = false) {
 		if (y >= 0 && y < h) px[y * w + x] = c;
 	};
 
+	for (let step = 0; step < steps; step++) advance();
+	for (let x = 0; x < 75; x++) {
+		// The fourth column of each band is the 1px gap.
+		if (x === (x & ~3) + 3) continue;
+
+		const barHeight = Math.round(saFalloff[x]) - PUSH_DOWN;
+		for (let y = h - barHeight; y < h; y++) {
+			// Row y takes colour y: viscolor 2..17 is the gradient, shifted by PUSH_DOWN.
+			put(x, y, colors[2 - PUSH_DOWN + y]);
+		}
+		put(x, h - (barPeak[x] + 1 - PUSH_DOWN), colors[PEAK_COLOR]);
+	}
+	/** @type {CanvasRenderingContext2D} */ (box.getContext('2d')).putImageData(image, 0, 0);
+	ctx.drawImage(box, VIS_POS.x, VIS_POS.y);
+}
+
+/** One 60 fps frame of Winamp's bars and peaks, from the columns in `sample`. */
+function advance() {
 	for (let x = 0; x < 75; x++) {
 		const chunk = x & ~3;
 		saData[x] = (sample[chunk] + sample[chunk + 1] + sample[chunk + 2] + sample[chunk + 3]) / 4;
@@ -109,17 +129,5 @@ export function drawAnalyzer(ctx, skinColors, columns, frozen = false) {
 		saData2[x] *= PEAK_FALLOFF;
 		if (saPeaks[x] <= 0) saPeaks[x] = 0;
 		if (Math.round(barPeak[x]) < 1) barPeak[x] = -3;
-
-		// The fourth column of each band is the 1px gap.
-		if (x === chunk + 3) continue;
-
-		const barHeight = Math.round(saFalloff[x]) - PUSH_DOWN;
-		for (let y = h - barHeight; y < h; y++) {
-			// Row y takes colour y: viscolor 2..17 is the gradient, shifted by PUSH_DOWN.
-			put(x, y, colors[2 - PUSH_DOWN + y]);
-		}
-		put(x, h - (barPeak[x] + 1 - PUSH_DOWN), colors[PEAK_COLOR]);
 	}
-	/** @type {CanvasRenderingContext2D} */ (box.getContext('2d')).putImageData(image, 0, 0);
-	ctx.drawImage(box, VIS_POS.x, VIS_POS.y);
 }
